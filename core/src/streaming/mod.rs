@@ -4,21 +4,23 @@ pub mod qr;
 pub mod youtube;
 
 use crate::models::{
-    now_millis, CollectionDetail, CollectionSummary, DiscoverFeed, LyricBundle, Platform,
-    QrLoginSession, QrPollResult, Quality, ServerEvent, StreamingAccountStatus,
-    StreamingLibraryOverview, StreamingPlatform, Track,
+    now_millis, CollectionDetail, CollectionSummary, DiscoverFeed, GoogleLoginPollResult,
+    GoogleLoginSession, LyricBundle, Platform, QrLoginSession, QrPollResult, Quality, ServerEvent,
+    StreamingAccountStatus, StreamingLibraryOverview, StreamingPlatform, Track,
 };
 use crate::platforms;
+use crate::security::constant_time_eq;
 use crate::storage::{Storage, StoredStreamingAccount};
 use crate::sync_util::MutexExt;
 use reqwest::Client;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
 const QR_SESSION_TTL_MS: i64 = 5 * 60 * 1000;
+const GOOGLE_SESSION_TTL_MS: i64 = 10 * 60 * 1000;
 const MAX_QR_SESSIONS: usize = 20;
 
 #[derive(Debug, Clone)]
@@ -58,12 +60,45 @@ struct ActiveQrSession {
     poll_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[derive(Clone)]
+struct ActiveGoogleSession {
+    status: String,
+    message: String,
+    account: Option<StreamingAccountStatus>,
+    expires_at: i64,
+}
+
 pub struct StreamingManager {
     client: Client,
+    loopback_client: Client,
     storage: Arc<Storage>,
     events: broadcast::Sender<ServerEvent>,
     qr_sessions: Mutex<HashMap<String, ActiveQrSession>>,
+    google_sessions: Mutex<HashMap<String, ActiveGoogleSession>>,
+    local_base_url: OnceLock<String>,
+    desktop_bridge_url: Option<String>,
+    desktop_bridge_token: Option<String>,
     anon_ytm_visitor: tokio::sync::RwLock<Option<String>>,
+}
+
+fn read_loopback_bridge_config() -> (Option<String>, Option<String>) {
+    let url = std::env::var("ONEMUSIC_DESKTOP_BRIDGE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| {
+            reqwest::Url::parse(s)
+                .ok()
+                .map(|u| u.scheme() == "http" && u.host_str() == Some("127.0.0.1"))
+                .unwrap_or(false)
+        });
+    let token = std::env::var("ONEMUSIC_DESKTOP_BRIDGE_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 16);
+    match (url, token) {
+        (Some(u), Some(t)) => (Some(u), Some(t)),
+        _ => (None, None),
+    }
 }
 
 impl StreamingManager {
@@ -72,13 +107,36 @@ impl StreamingManager {
         storage: Arc<Storage>,
         events: broadcast::Sender<ServerEvent>,
     ) -> Arc<Self> {
+        let (desktop_bridge_url, desktop_bridge_token) = read_loopback_bridge_config();
+        let loopback_client = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| client.clone());
         Arc::new(Self {
             client,
+            loopback_client,
             storage,
             events,
             qr_sessions: Mutex::new(HashMap::new()),
+            google_sessions: Mutex::new(HashMap::new()),
+            local_base_url: OnceLock::new(),
+            desktop_bridge_url,
+            desktop_bridge_token,
             anon_ytm_visitor: tokio::sync::RwLock::new(None),
         })
+    }
+
+    pub fn set_local_base_url(&self, base_url: String) {
+        let _ = self.local_base_url.set(base_url);
+    }
+
+    pub fn verify_bridge_token(&self, candidate: &str) -> bool {
+        let Some(expected) = self.desktop_bridge_token.as_deref() else {
+            return false;
+        };
+        constant_time_eq(candidate.as_bytes(), expected.as_bytes())
     }
 
     async fn get_or_fetch_anon_ytm_visitor(&self) -> Option<String> {
@@ -373,53 +431,197 @@ impl StreamingManager {
         }
     }
 
-    pub async fn login_with_cookie(
+    pub async fn start_google_login(
         &self,
         platform: StreamingPlatform,
-        cookie: &str,
-        visitor_data: Option<&str>,
-        data_sync_id: Option<&str>,
-    ) -> Result<StreamingAccountStatus, String> {
-        match platform {
-            StreamingPlatform::Wy => {
-                let normalized = netease::normalize_cookie(cookie)?;
-                self.finish_netease_login(&normalized, "cookie").await
-            }
-            StreamingPlatform::Tx => {
-                let creds = qqmusic::parse_qq_cookie(cookie)?;
-                self.finish_qq_login(&creds.raw_cookie, "{}", "cookie")
-                    .await
-            }
-            StreamingPlatform::Ytm => {
-                let mut creds = youtube::parse_credentials(cookie, visitor_data, data_sync_id)?;
-                if creds.visitor_data.is_empty() {
-                    creds.visitor_data =
-                        youtube::fetch_visitor_data(&self.client, Some(&creds.cookie)).await;
+    ) -> Result<GoogleLoginSession, String> {
+        if platform != StreamingPlatform::Ytm {
+            return Err("仅 YouTube Music 支持 Google 窗口登录".into());
+        }
+        let (Some(bridge_url), Some(bridge_token)) = (
+            self.desktop_bridge_url.as_deref(),
+            self.desktop_bridge_token.as_deref(),
+        ) else {
+            return Err(
+                "请在 1Music 桌面应用内使用 Google 账号登录 / Please sign in with Google inside the 1Music desktop app"
+                    .into(),
+            );
+        };
+        let Some(local_base) = self.local_base_url.get() else {
+            return Err("1music-core 本地地址未就绪 / Local server URL not ready".into());
+        };
+
+        let mut id_bytes = [0u8; 16];
+        let _ = getrandom::getrandom(&mut id_bytes);
+        let session_id = hex::encode(id_bytes);
+        let now = now_millis();
+        let expires_at = now + GOOGLE_SESSION_TTL_MS;
+
+        {
+            let mut guard = self.google_sessions.lock_or_recover();
+            guard.retain(|_, s| s.expires_at > now);
+            while guard.len() >= MAX_QR_SESSIONS {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                } else {
+                    break;
                 }
-                let profile = youtube::fetch_profile(&self.client, &creds).await?;
-                let extra_json = json!({
-                    "visitorData": creds.visitor_data,
-                    "dataSyncId": creds.data_sync_id,
-                })
-                .to_string();
-                let stored = StoredStreamingAccount {
-                    platform: StreamingPlatform::Ytm,
-                    cookie: creds.cookie,
-                    user_id: profile.user_id,
-                    nickname: profile.nickname,
-                    avatar_url: profile.avatar_url,
-                    extra_json,
-                    extra_label: profile.extra_label,
-                    login_method: "cookie".into(),
-                    updated_at: now_millis(),
-                };
-                self.storage
-                    .upsert_streaming_account(&stored)
-                    .map_err(|e| e.to_string())?;
-                let _ = self.events.send(ServerEvent::AccountsUpdated);
-                Ok(stored.to_status())
+            }
+            guard.insert(
+                session_id.clone(),
+                ActiveGoogleSession {
+                    status: "pending".into(),
+                    message: "请在弹出的 Google 登录窗口中完成登录…".into(),
+                    account: None,
+                    expires_at,
+                },
+            );
+        }
+
+        let callback_url = format!("{local_base}/api/streaming/oauth/complete");
+        let resp = self
+            .loopback_client
+            .post(format!("{bridge_url}/open-google-login"))
+            .header("X-Bridge-Token", bridge_token)
+            .header("X-Session-Id", &session_id)
+            .header("X-Callback-Url", &callback_url)
+            .send()
+            .await
+            .map_err(|e| {
+                self.google_sessions.lock_or_recover().remove(&session_id);
+                format!("无法唤起 Google 登录窗口: {}", e.without_url())
+            })?;
+
+        if !resp.status().is_success() {
+            self.google_sessions.lock_or_recover().remove(&session_id);
+            return Err(format!(
+                "唤起 Google 登录窗口失败 (HTTP {})",
+                resp.status().as_u16()
+            ));
+        }
+
+        Ok(GoogleLoginSession {
+            session_id,
+            platform,
+            message: "请在弹出的 Google 登录窗口中完成登录…".into(),
+            expires_at,
+        })
+    }
+
+    pub fn poll_google_login(&self, session_id: &str) -> GoogleLoginPollResult {
+        let now = now_millis();
+        let mut guard = self.google_sessions.lock_or_recover();
+        let Some(session) = guard.get(session_id).cloned() else {
+            return GoogleLoginPollResult {
+                status: "expired".into(),
+                message: "登录会话已过期，请重新点击登录".into(),
+                account: None,
+            };
+        };
+        if session.expires_at <= now && session.status == "pending" {
+            guard.remove(session_id);
+            return GoogleLoginPollResult {
+                status: "expired".into(),
+                message: "登录会话已超时，请重新点击登录".into(),
+                account: None,
+            };
+        }
+        if session.status != "pending" {
+            guard.remove(session_id);
+        }
+        GoogleLoginPollResult {
+            status: session.status,
+            message: session.message,
+            account: session.account,
+        }
+    }
+
+    pub async fn complete_google_login(
+        &self,
+        session_id: &str,
+        status: &str,
+        raw_cookie: &str,
+    ) -> Result<(), String> {
+        let exists = {
+            let guard = self.google_sessions.lock_or_recover();
+            guard
+                .get(session_id)
+                .map(|s| s.expires_at > now_millis())
+                .unwrap_or(false)
+        };
+        if !exists {
+            return Err("unknown or expired session".into());
+        }
+
+        match status {
+            "cancelled" => {
+                if let Some(s) = self.google_sessions.lock_or_recover().get_mut(session_id) {
+                    if s.status == "pending" {
+                        s.status = "cancelled".into();
+                        s.message = "已取消 Google 登录".into();
+                    }
+                }
+                Ok(())
+            }
+            "ok" => match self.finish_ytm_login(raw_cookie).await {
+                Ok(account) => {
+                    if let Some(s) = self.google_sessions.lock_or_recover().get_mut(session_id) {
+                        s.status = "authorized".into();
+                        s.message = "YouTube Music 登录成功".into();
+                        s.account = Some(account);
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if let Some(s) = self.google_sessions.lock_or_recover().get_mut(session_id) {
+                        s.status = "failed".into();
+                        s.message = err.clone();
+                    }
+                    Err(err)
+                }
+            },
+            _ => {
+                if let Some(s) = self.google_sessions.lock_or_recover().get_mut(session_id) {
+                    s.status = "failed".into();
+                    s.message = "Google 登录未能完成，请重试".into();
+                }
+                Ok(())
             }
         }
+    }
+
+    async fn finish_ytm_login(&self, cookie: &str) -> Result<StreamingAccountStatus, String> {
+        let mut creds = youtube::parse_credentials(cookie, None, None)?;
+        if creds.visitor_data.is_empty() {
+            creds.visitor_data =
+                youtube::fetch_visitor_data(&self.client, Some(&creds.cookie)).await;
+        }
+        let profile = youtube::fetch_profile(&self.client, &creds).await?;
+        let extra_json = json!({
+            "visitorData": creds.visitor_data,
+            "dataSyncId": creds.data_sync_id,
+        })
+        .to_string();
+        let stored = StoredStreamingAccount {
+            platform: StreamingPlatform::Ytm,
+            cookie: creds.cookie,
+            user_id: profile.user_id,
+            nickname: profile.nickname,
+            avatar_url: profile.avatar_url,
+            extra_json,
+            extra_label: profile.extra_label,
+            login_method: "google_web".into(),
+            updated_at: now_millis(),
+        };
+        self.storage
+            .upsert_streaming_account(&stored)
+            .map_err(|e| e.to_string())?;
+        let _ = self.events.send(ServerEvent::AccountsUpdated);
+        Ok(stored.to_status())
     }
 
     async fn finish_netease_login(

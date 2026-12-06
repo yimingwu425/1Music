@@ -159,17 +159,16 @@ function AppInner() {
   }, []);
 
   const handleStreamingLoginSuccess = useCallback(
-    (account: StreamingAccountStatus, method: 'qr' | 'cookie') => {
+    (account: StreamingAccountStatus) => {
       setLoginModalPlatform(null);
+      const platformLabel = t(`streaming.platform.${account.platform}`);
       pushToast(
         t('streaming.loginSuccess', {
-          name: account.nickname || account.userId || account.platform,
+          platform: account.nickname ? `${platformLabel} (${account.nickname})` : platformLabel,
         }),
         'info',
       );
-      if (method === 'qr') {
-        void refreshStreamingAccounts();
-      }
+      void refreshStreamingAccounts();
     },
     [pushToast, refreshStreamingAccounts, t],
   );
@@ -488,7 +487,6 @@ function AppInner() {
           liquidGlassEnabled={store.settings.liquidGlassEnabled}
           onClose={handleCloseLoginModal}
           onSuccess={handleStreamingLoginSuccess}
-          onLoginCookie={store.loginStreamingCookie}
           t={store.t}
         />
       )}

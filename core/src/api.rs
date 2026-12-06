@@ -16,7 +16,7 @@ use crate::sources::SourceManager;
 use crate::storage::Storage;
 use crate::streaming::StreamingManager;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
@@ -82,13 +82,8 @@ struct StartQrRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CookieLoginRequest {
+struct StartOAuthRequest {
     platform: String,
-    cookie: String,
-    #[serde(default)]
-    visitor_data: Option<String>,
-    #[serde(default)]
-    data_sync_id: Option<String>,
 }
 
 fn default_page() -> u32 {
@@ -237,9 +232,14 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             "/api/streaming/accounts/qr/poll/{session_id}",
             get(poll_streaming_qr),
         )
+        .route("/api/streaming/oauth/start", post(start_streaming_oauth))
         .route(
-            "/api/streaming/accounts/cookie",
-            post(login_streaming_cookie),
+            "/api/streaming/oauth/poll/{session_id}",
+            get(poll_streaming_oauth),
+        )
+        .route(
+            "/api/streaming/oauth/complete",
+            post(complete_streaming_oauth),
         )
         .route(
             "/api/streaming/accounts/{platform}",
@@ -826,9 +826,9 @@ async fn poll_streaming_qr(
     }
 }
 
-async fn login_streaming_cookie(
+async fn start_streaming_oauth(
     State(st): State<AppState>,
-    Json(req): Json<CookieLoginRequest>,
+    Json(req): Json<StartOAuthRequest>,
 ) -> impl IntoResponse {
     let Some(platform) = StreamingPlatform::parse(&req.platform) else {
         return (
@@ -837,25 +837,50 @@ async fn login_streaming_cookie(
         )
             .into_response();
     };
+    match st.streaming.start_google_login(platform).await {
+        Ok(session) => (StatusCode::OK, Json(json!(session))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn poll_streaming_oauth(
+    State(st): State<AppState>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    let result = st.streaming.poll_google_login(&session_id);
+    (StatusCode::OK, Json(json!(result)))
+}
+
+async fn complete_streaming_oauth(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    let token = headers
+        .get("x-bridge-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !st.streaming.verify_bridge_token(token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+    let session_id = headers
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let status = headers
+        .get("x-auth-status")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("failed");
     match st
         .streaming
-        .login_with_cookie(
-            platform,
-            &req.cookie,
-            req.visitor_data.as_deref(),
-            req.data_sync_id.as_deref(),
-        )
+        .complete_google_login(session_id, status, &body)
         .await
     {
-        Ok(account) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "account": account,
-                "accounts": st.streaming.list_account_statuses(),
-            })),
-        )
-            .into_response(),
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
     }
 }

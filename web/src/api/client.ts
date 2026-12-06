@@ -37,6 +37,19 @@ export interface QrPollResult {
   account?: StreamingAccountStatus | null;
 }
 
+export interface GoogleLoginSession {
+  sessionId: string;
+  platform: StreamingPlatform;
+  message: string;
+  expiresAt: number;
+}
+
+export interface GoogleLoginPollResult {
+  status: 'pending' | 'authorized' | 'cancelled' | 'expired' | 'failed' | string;
+  message: string;
+  account?: StreamingAccountStatus | null;
+}
+
 export interface StreamingLibraryOverview {
   accounts: StreamingAccountStatus[];
   playlists: CollectionSummary[];
@@ -436,18 +449,14 @@ export const api = {
     jsonFetch<QrPollResult>(
       `/api/streaming/accounts/qr/poll/${encodeURIComponent(sessionId)}`,
     ),
-  loginStreamingCookie: (
-    platform: StreamingPlatform,
-    cookie: string,
-    visitorData?: string,
-    dataSyncId?: string,
-  ) =>
-    jsonFetch<{ ok: boolean; account: StreamingAccountStatus; accounts: StreamingAccountStatus[] }>(
-      '/api/streaming/accounts/cookie',
-      {
-        method: 'POST',
-        body: JSON.stringify({ platform, cookie, visitorData, dataSyncId }),
-      },
+  startStreamingOAuth: (platform: StreamingPlatform) =>
+    jsonFetch<GoogleLoginSession>('/api/streaming/oauth/start', {
+      method: 'POST',
+      body: JSON.stringify({ platform }),
+    }),
+  pollStreamingOAuth: (sessionId: string) =>
+    jsonFetch<GoogleLoginPollResult>(
+      `/api/streaming/oauth/poll/${encodeURIComponent(sessionId)}`,
     ),
   logoutStreamingAccount: (platform: StreamingPlatform) =>
     jsonFetch<{ ok: boolean; accounts: StreamingAccountStatus[] }>(

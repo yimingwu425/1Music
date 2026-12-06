@@ -793,6 +793,24 @@ pub struct QrPollResult {
     pub account: Option<StreamingAccountStatus>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleLoginSession {
+    pub session_id: String,
+    pub platform: StreamingPlatform,
+    pub message: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleLoginPollResult {
+    pub status: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<StreamingAccountStatus>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamingLibraryOverview {

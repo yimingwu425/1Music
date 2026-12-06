@@ -614,20 +614,6 @@ export function useAppStore() {
     [settings.appMode, tab, updateSettings, pushToast, t],
   );
 
-  const loginStreamingCookie = useCallback(
-    async (
-      platform: StreamingPlatform,
-      cookie: string,
-      visitorData?: string,
-      dataSyncId?: string,
-    ): Promise<StreamingAccountStatus> => {
-      const res = await api.loginStreamingCookie(platform, cookie, visitorData, dataSyncId);
-      setStreamingAccounts(res.accounts);
-      return res.account;
-    },
-    [],
-  );
-
   const logoutStreamingAccount = useCallback(
     async (platform: StreamingPlatform) => {
       try {
@@ -838,7 +824,6 @@ export function useAppStore() {
     setPluginCredential,
     streamingAccounts,
     refreshStreamingAccounts,
-    loginStreamingCookie,
     logoutStreamingAccount,
     openApiUrl,
     openApiToken,

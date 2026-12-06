@@ -189,6 +189,7 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
         .map_err(|e| format!("bind {bind_addr}: {e}"))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let base_url = format!("http://{local_addr}");
+    state.streaming.set_local_base_url(base_url.clone());
 
     if let Some(ref ready_file) = cfg.ready_file {
         if let Some(parent) = ready_file.parent() {
