@@ -214,13 +214,17 @@ jobs:
       - name: Prepare bilingual release notes
         run: |
           cat > release-notes.md <<'EOF'
-          ## 1Music v0.4.0 — Official Streaming Accounts (NetEase / QQ Music / YouTube Music) & True Dual-Mode Architecture
+          ## 1Music v0.4.1 — NetEase PC EAPI QR Login Fix & Dual-Mode Streaming
 
-          真正意义上的双模式桌面音乐播放器：清晰区分 **本地模式（第三方音源 & 本地无损曲库）** 与 **流媒体模式（官方账号直连：网易云音乐 / QQ 音乐 / YouTube Music）**，全部采用纯 Rust 零外部新增依赖实现，并延续 MeloX 级物理动效与 25 MB 极致轻量体积。
+          修复网易云音乐扫码登录触发「请切换其他登录方式或升级新版本再试」的问题，并优化登录弹窗标签布局。
 
-          > Lightweight native macOS desktop music app built with **Rust Core + Tauri v2 + React/TypeScript**, now with official account login and direct streaming for **NetEase Cloud Music, QQ Music, and YouTube Music** alongside the third-party Local Mode workbench.
+          > Hotfix release upgrading NetEase Cloud Music QR login to the official desktop EAPI (`interfacepc.music.163.com`, `type=3`, stable PC client identity) and polishing the streaming login modal layout.
 
-          ### 核心升级 / Highlights
+          ### v0.4.1 修复 / Hotfixes
+          - **修复网易云音乐扫码登录风控拦截**：将 `/login/qrcode/unikey` 与 `/login/qrcode/client/login` 从旧版明文接口（`type=1`）升级为官方桌面端 EAPI 加密接口（`interfacepc.music.163.com/eapi/...`、`type=3`、`os=pc; appver=3.1.23.204814`、进程级稳定 `deviceId`、HTTPS 二维码链接及 AES-ECB 响应解密兜底），解决「请切换其他登录方式或升级新版本再试」报错。
+          - **优化登录弹窗 UI**：修复「扫码登录 / Cookie 导入」分段标签在小宽度下换行的问题。
+
+          ### 核心特性 / Highlights (v0.4.x)
           - **流媒体模式（官方账号直连）/ Official Streaming Mode**:
             - **网易云音乐 (`wy`)**: 内置纯 Rust SVG 二维码扫码登录 + `MUSIC_U` Cookie 登录，直接同步「我喜欢的音乐」、个人自建/收藏歌单、每日推荐歌曲，官方 EAPI 直连无损/高品音源与逐行/翻译歌词。
             - **QQ 音乐 (`tx`)**: 支持 QQ 扫码、微信扫码与 Cookie 登录，自动完成 OAuth `musicu.fcg` 票据交换，直连个人收藏歌单、`CgiGetDiss` 歌单详情与 `UrlGetVkey` 官方音频流及歌词。

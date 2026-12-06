@@ -4,16 +4,19 @@ use crate::models::{
     format_play_time, format_size, now_millis, CollectionDetail, CollectionSummary, LyricBundle,
     Platform, Quality, QualityInfo, Track,
 };
-use crate::platforms::wy::eapi_encrypt;
+use crate::platforms::wy::{eapi_decrypt, eapi_encrypt};
 use crate::streaming::qr;
 use crate::streaming::OfficialAudio;
 use reqwest::Client;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const DESKTOP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const IOS_EAPI_UA: &str = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)";
+const PC_EAPI_UA: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.23.204814";
+const EAPI_HOST: &str = "interface.music.163.com";
+const EAPI_PC_HOST: &str = "interfacepc.music.163.com";
 
 #[derive(Debug, Clone)]
 pub struct NeteaseProfile {
@@ -106,35 +109,51 @@ pub fn normalize_cookie(raw: &str) -> Result<String, String> {
     Ok(joined)
 }
 
-fn generate_device_id() -> String {
-    let mut bytes = [0u8; 26];
-    let _ = getrandom::getrandom(&mut bytes);
-    hex::encode_upper(bytes)
+fn stable_device_id() -> &'static str {
+    static DEVICE_ID: OnceLock<String> = OnceLock::new();
+    DEVICE_ID.get_or_init(|| {
+        let mut bytes = [0u8; 26];
+        let _ = getrandom::getrandom(&mut bytes);
+        hex::encode_upper(bytes)
+    })
 }
 
-async fn eapi_post(
+fn parse_eapi_json(bytes: &[u8]) -> Result<Value, String> {
+    if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
+        return Ok(val);
+    }
+    let decrypted = eapi_decrypt(bytes)?;
+    serde_json::from_slice::<Value>(&decrypted)
+        .map_err(|e| format!("NetEase JSON parse error: {e}"))
+}
+
+async fn eapi_post_host_with_cookies(
     client: &Client,
+    host: &str,
     uri: &str,
     data: Value,
     cookie_opt: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<(Value, BTreeMap<String, String>), String> {
     let eapi_path = uri.replacen("/api/", "/eapi/", 1);
-    let url = format!("https://interface.music.163.com{eapi_path}");
+    let url = format!("https://{host}{eapi_path}");
 
     let mut header_map = BTreeMap::new();
-    header_map.insert("osver".to_string(), "16.2".to_string());
-    header_map.insert("deviceId".to_string(), generate_device_id());
-    header_map.insert("os".to_string(), "iPhone OS".to_string());
-    header_map.insert("appver".to_string(), "9.0.90".to_string());
+    header_map.insert(
+        "osver".to_string(),
+        "Microsoft-Windows-10-Professional-build-22631-64bit".to_string(),
+    );
+    header_map.insert("deviceId".to_string(), stable_device_id().to_string());
+    header_map.insert("os".to_string(), "pc".to_string());
+    header_map.insert("appver".to_string(), "3.1.23.204814".to_string());
     header_map.insert("versioncode".to_string(), "140".to_string());
     header_map.insert("mobilename".to_string(), String::new());
-    header_map.insert("buildver".to_string(), "5038".to_string());
-    header_map.insert("resolution".to_string(), "1170x2532".to_string());
-    header_map.insert("channel".to_string(), "distribution".to_string());
-    let req_suffix = (rand::random::<u32>() % 9000) + 1000;
+    header_map.insert("buildver".to_string(), "1740000000".to_string());
+    header_map.insert("resolution".to_string(), "1920x1080".to_string());
+    header_map.insert("channel".to_string(), "netease".to_string());
+    let req_suffix = rand::random::<u32>() % 10000;
     header_map.insert(
         "requestId".to_string(),
-        format!("{}_{}", now_millis(), req_suffix),
+        format!("{}_{req_suffix:04}", now_millis()),
     );
 
     if let Some(raw_cookie) = cookie_opt.filter(|c| !c.trim().is_empty()) {
@@ -171,8 +190,7 @@ async fn eapi_post(
     let resp = client
         .post(&url)
         .timeout(Duration::from_secs(10))
-        .header("User-Agent", IOS_EAPI_UA)
-        .header("Referer", "https://music.163.com/")
+        .header("User-Agent", PC_EAPI_UA)
         .header("Cookie", cookie_header)
         .form(&[("params", params)])
         .send()
@@ -182,72 +200,89 @@ async fn eapi_post(
     if !resp.status().is_success() {
         return Err(format!("NetEase HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| format!("NetEase JSON parse error: {}", e.without_url()))
-}
 
-pub async fn start_qr_login(client: &Client) -> Result<(String, String, String), String> {
-    let resp = client
-        .post("https://music.163.com/api/login/qrcode/unikey?type=1")
-        .timeout(Duration::from_secs(8))
-        .header("User-Agent", DESKTOP_UA)
-        .header("Referer", "https://music.163.com/")
-        .form(&[("type", "1")])
-        .send()
-        .await
-        .map_err(|e| format!("NetEase QR unikey error: {}", e.without_url()))?;
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("NetEase QR unikey JSON error: {}", e.without_url()))?;
-    let unikey = val
-        .get("unikey")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "NetEase did not return QR unikey".to_string())?
-        .to_string();
-
-    let qr_url = format!("http://music.163.com/login?codekey={unikey}");
-    let qr_image_data_url = qr::encode_svg_data_url(&qr_url)?;
-    Ok((unikey, qr_url, qr_image_data_url))
-}
-
-pub async fn poll_qr_login(client: &Client, unikey: &str) -> Result<NeteaseQrPoll, String> {
-    let url = format!(
-        "https://music.163.com/api/login/qrcode/client/login?key={}&type=1",
-        percent_encoding::utf8_percent_encode(unikey, percent_encoding::NON_ALPHANUMERIC)
-    );
-    let resp = client
-        .post(&url)
-        .timeout(Duration::from_secs(8))
-        .header("User-Agent", DESKTOP_UA)
-        .header("Referer", "https://music.163.com/")
-        .form(&[("key", unikey), ("type", "1")])
-        .send()
-        .await
-        .map_err(|e| format!("NetEase QR poll failed: {}", e.without_url()))?;
-
-    let mut cookie_map = BTreeMap::new();
+    let mut set_cookies = BTreeMap::new();
     for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
         if let Ok(s) = val.to_str() {
             if let Some(first) = s.split(';').next() {
                 if let Some((k, v)) = first.split_once('=') {
                     let k = k.trim();
                     let v = v.trim();
-                    if !k.is_empty() && !v.is_empty() {
-                        cookie_map.insert(k.to_string(), v.to_string());
+                    if !k.is_empty()
+                        && !v.is_empty()
+                        && !COOKIE_ATTR_NAMES.contains(&k.to_ascii_lowercase().as_str())
+                        && !k.bytes().any(|b| !(0x20..0x7f).contains(&b))
+                        && !v.bytes().any(|b| !(0x20..0x7f).contains(&b))
+                    {
+                        set_cookies.insert(k.to_string(), v.to_string());
                     }
                 }
             }
         }
     }
 
-    let body: Value = resp
-        .json()
+    let bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("NetEase QR poll JSON error: {e}"))?;
+        .map_err(|e| format!("NetEase body read error: {}", e.without_url()))?;
+    let val = parse_eapi_json(&bytes)?;
+    Ok((val, set_cookies))
+}
+
+async fn eapi_post(
+    client: &Client,
+    uri: &str,
+    data: Value,
+    cookie_opt: Option<&str>,
+) -> Result<Value, String> {
+    let (val, _) = eapi_post_host_with_cookies(client, EAPI_HOST, uri, data, cookie_opt).await?;
+    Ok(val)
+}
+
+pub async fn start_qr_login(client: &Client) -> Result<(String, String, String), String> {
+    let (val, _) = eapi_post_host_with_cookies(
+        client,
+        EAPI_PC_HOST,
+        "/api/login/qrcode/unikey",
+        json!({ "type": 3 }),
+        None,
+    )
+    .await?;
+
+    let unikey = val
+        .get("unikey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let unikey = match unikey {
+        Some(k) => k,
+        None => {
+            let msg = val
+                .get("message")
+                .or_else(|| val.get("msg"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("NetEase did not return QR unikey");
+            return Err(msg.to_string());
+        }
+    };
+
+    let qr_url = format!("https://music.163.com/login?codekey={unikey}");
+    let qr_image_data_url = qr::encode_svg_data_url(&qr_url)?;
+    Ok((unikey, qr_url, qr_image_data_url))
+}
+
+pub async fn poll_qr_login(client: &Client, unikey: &str) -> Result<NeteaseQrPoll, String> {
+    let (body, mut cookie_map) = eapi_post_host_with_cookies(
+        client,
+        EAPI_PC_HOST,
+        "/api/login/qrcode/client/login",
+        json!({ "key": unikey, "type": 3 }),
+        None,
+    )
+    .await?;
+
     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
     let msg = body
         .get("message")

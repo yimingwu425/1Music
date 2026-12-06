@@ -2665,7 +2665,7 @@ button:disabled {
 }
 
 .streaming-modal-tabs {
-  align-self: stretch;
+  width: 100%;
   display: flex;
 }
 
@@ -2675,6 +2675,7 @@ button:disabled {
   align-items: center;
   justify-content: center;
   gap: 6px;
+  white-space: nowrap;
 }
 
 .streaming-qr-body {

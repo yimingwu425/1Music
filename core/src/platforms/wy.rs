@@ -1,9 +1,9 @@
 use crate::models::{
     format_play_time, format_size, LyricBundle, Platform, Quality, QualityInfo, Track,
 };
-use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyInit};
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit};
 use aes::Aes128;
-use ecb::Encryptor;
+use ecb::{Decryptor, Encryptor};
 use md5::{Digest, Md5};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -19,6 +19,21 @@ pub fn eapi_encrypt(url: &str, data: &Value) -> Result<String, String> {
     let encryptor = Encryptor::<Aes128>::new_from_slice(EAPI_KEY).map_err(|e| e.to_string())?;
     let encrypted = encryptor.encrypt_padded_vec_mut::<Pkcs7>(plain.as_bytes());
     Ok(hex::encode_upper(encrypted))
+}
+
+pub fn eapi_decrypt(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let ciphertext = if !raw.is_empty()
+        && raw.len().is_multiple_of(2)
+        && raw.iter().all(|b| b.is_ascii_hexdigit())
+    {
+        hex::decode(raw).map_err(|e| e.to_string())?
+    } else {
+        raw.to_vec()
+    };
+    let decryptor = Decryptor::<Aes128>::new_from_slice(EAPI_KEY).map_err(|e| e.to_string())?;
+    decryptor
+        .decrypt_padded_vec_mut::<Pkcs7>(&ciphertext)
+        .map_err(|_| "EAPI response decrypt failed".to_string())
 }
 
 pub async fn search(
@@ -233,5 +248,13 @@ mod tests {
         assert!(enc
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+
+        let dec_hex = eapi_decrypt(enc.as_bytes()).unwrap();
+        let dec_hex_str = String::from_utf8(dec_hex).unwrap();
+        assert!(dec_hex_str.starts_with("/api/song/lyric/v1-36cd479b6b5-"));
+
+        let raw = hex::decode(&enc).unwrap();
+        let dec_raw = eapi_decrypt(&raw).unwrap();
+        assert_eq!(String::from_utf8(dec_raw).unwrap(), dec_hex_str);
     }
 }
