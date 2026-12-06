@@ -142,10 +142,14 @@ export class SpringDriver {
     return this.state.value;
   }
 
-  snap(value: number): void {
+  setValue(value: number): void {
     this.stop();
     this.state = { value, velocity: 0 };
     this.target = value;
+  }
+
+  snap(value: number): void {
+    this.setValue(value);
     this.onUpdate(value);
   }
 
@@ -176,6 +180,7 @@ export class SpringDriver {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.state.velocity = 0;
   }
 
   private tick = (now: number): void => {

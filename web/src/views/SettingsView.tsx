@@ -34,17 +34,18 @@ export interface SettingsViewProps {
   plugins: PluginSummary[];
   openApiUrl: string;
   openApiToken?: string | null;
-  onUpdateSettings: (patch: Partial<AppSettings>, notify?: boolean) => Promise<void>;
+  onUpdateSettings: (patch: Partial<AppSettings>, notify?: boolean) => Promise<boolean | void>;
+  onChangePlayQuality: (quality: Quality) => Promise<void>;
   onSwitchMode: (mode: AppMode) => Promise<void>;
   onResyncSources: () => Promise<void>;
   onImportLxScript: (filename: string, script: string) => Promise<void>;
   onToggleLxScript: (id: string, enabled: boolean) => Promise<void>;
   onDeleteLxScript: (id: string) => Promise<void>;
-  onSaveResolver: (cfg: ResolverConfig) => Promise<void>;
+  onSaveResolver: (cfg: ResolverConfig) => Promise<boolean | void>;
   onInstallPlugin: (archiveBase64: string) => Promise<void>;
   onTogglePlugin: (id: string, enabled: boolean) => Promise<void>;
   onUninstallPlugin: (id: string) => Promise<void>;
-  onSetPluginCredential: (id: string, token: string | null) => Promise<void>;
+  onSetPluginCredential: (id: string, token: string | null) => Promise<boolean | void>;
   onNotifyError: (msg: string) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
@@ -67,6 +68,15 @@ function defaultResolver(kind: ResolverKind): ResolverConfig {
   };
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(''));
+}
+
 export function SettingsView({
   settings,
   sources,
@@ -76,6 +86,7 @@ export function SettingsView({
   openApiUrl,
   openApiToken,
   onUpdateSettings,
+  onChangePlayQuality,
   onSwitchMode,
   onResyncSources,
   onImportLxScript,
@@ -91,6 +102,7 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<{ base: string; value: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [tokenCopied, setTokenCopied] = useState(false);
 
   // Third-party resolver local drafts & test state
@@ -107,6 +119,7 @@ export function SettingsView({
   const [pluginTokens, setPluginTokens] = useState<Record<string, string>>({});
   const [diagPluginId, setDiagPluginId] = useState<string | null>(null);
   const [diagLines, setDiagLines] = useState<string[]>([]);
+  const diagSeqRef = useRef(0);
 
   const lxFileInputRef = useRef<HTMLInputElement | null>(null);
   const pluginFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -128,6 +141,17 @@ export function SettingsView({
       ...prev,
       [kind]: { ...cur, ...patch, kind },
     }));
+  };
+
+  const handleSaveResolver = async (cfg: ResolverConfig) => {
+    const ok = await onSaveResolver(cfg);
+    if (ok !== false) {
+      setResolverDrafts((prev) => {
+        const next = { ...prev };
+        delete next[cfg.kind];
+        return next;
+      });
+    }
   };
 
   const handleSaveDir = async (e: FormEvent) => {
@@ -170,43 +194,57 @@ export function SettingsView({
   const handleLxFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || uploading) return;
+    if (file.size > 2 * 1024 * 1024) {
+      onNotifyError('Script exceeds 2 MiB size limit');
+      return;
+    }
+    setUploading(true);
     try {
       const text = await file.text();
       await onImportLxScript(file.name, text);
     } catch (err) {
       onNotifyError(String(err));
+    } finally {
+      setUploading(false);
     }
   };
 
   const handlePluginFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || uploading) return;
+    if (file.size > 4 * 1024 * 1024) {
+      onNotifyError('Plugin archive exceeds 4 MiB size limit');
+      return;
+    }
+    setUploading(true);
     try {
       const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let bin = '';
-      for (let i = 0; i < bytes.length; i++) {
-        bin += String.fromCharCode(bytes[i]);
-      }
-      await onInstallPlugin(btoa(bin));
+      await onInstallPlugin(bytesToBase64(new Uint8Array(buf)));
     } catch (err) {
       onNotifyError(String(err));
+    } finally {
+      setUploading(false);
     }
   };
 
   const handleOpenDiagnostics = async (pluginId: string) => {
     if (diagPluginId === pluginId) {
+      diagSeqRef.current += 1;
       setDiagPluginId(null);
       return;
     }
+    const seq = ++diagSeqRef.current;
     try {
       const res = await api.pluginDiagnostics(pluginId);
+      if (seq !== diagSeqRef.current) return;
       setDiagLines(res.lines);
       setDiagPluginId(pluginId);
     } catch (err) {
-      onNotifyError(String(err));
+      if (seq === diagSeqRef.current) {
+        onNotifyError(String(err));
+      }
     }
   };
 
@@ -281,7 +319,7 @@ export function SettingsView({
                 type="button"
                 className={`seg-btn${settings.playQuality === q ? ' active' : ''}`}
                 aria-pressed={settings.playQuality === q}
-                onClick={() => void onUpdateSettings({ playQuality: q }, true)}
+                onClick={() => void onChangePlayQuality(q)}
                 data-testid={`play-quality-${q}`}
               >
                 {qualityLabel(q)}
@@ -505,7 +543,7 @@ export function SettingsView({
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => void onSaveResolver(cfg)}
+                    onClick={() => void handleSaveResolver(cfg)}
                   >
                     {t('settings.resolverSaveBtn')}
                   </button>
@@ -557,6 +595,7 @@ export function SettingsView({
           <button
             type="button"
             className="btn-secondary"
+            disabled={uploading}
             onClick={() => lxFileInputRef.current?.click()}
             data-testid="lx-import-btn"
           >
@@ -594,8 +633,10 @@ export function SettingsView({
             </div>
             <button
               type="button"
+              role="switch"
               className={`toggle-pill${src.enabled ? ' on' : ''}`}
-              aria-pressed={src.enabled}
+              aria-checked={src.enabled}
+              aria-label={src.name}
               onClick={() => void onToggleLxScript(src.id, !src.enabled)}
             >
               <span className="toggle-knob" />
@@ -605,6 +646,7 @@ export function SettingsView({
               className="icon-btn"
               onClick={() => void onDeleteLxScript(src.id)}
               title={t('downloads.action.remove')}
+              aria-label={t('downloads.action.remove')}
             >
               <Trash2 size={14} strokeWidth={1.8} />
             </button>
@@ -626,6 +668,7 @@ export function SettingsView({
           <button
             type="button"
             className="btn-primary"
+            disabled={uploading}
             onClick={() => pluginFileInputRef.current?.click()}
             data-testid="plugin-install-btn"
           >
@@ -645,6 +688,7 @@ export function SettingsView({
                 <div>
                   <strong className="extension-card-title">
                     {pl.name} <span className="ext-badge">v{pl.version}</span>
+                    {pl.hasCredential && <span className="ext-badge">TOKEN ✓</span>}
                   </strong>
                   <div className="extension-row-sub">
                     {pl.id} · {pl.capabilities.join(', ')}
@@ -653,8 +697,10 @@ export function SettingsView({
                 <div className="ext-card-actions">
                   <button
                     type="button"
+                    role="switch"
                     className={`toggle-pill${pl.enabled ? ' on' : ''}`}
-                    aria-pressed={pl.enabled}
+                    aria-checked={pl.enabled}
+                    aria-label={pl.name}
                     onClick={() => void onTogglePlugin(pl.id, !pl.enabled)}
                   >
                     <span className="toggle-knob" />
@@ -664,6 +710,7 @@ export function SettingsView({
                     className="icon-btn"
                     onClick={() => void handleOpenDiagnostics(pl.id)}
                     title={t('settings.pluginDiagnostics')}
+                    aria-label={t('settings.pluginDiagnostics')}
                   >
                     <Terminal size={14} strokeWidth={1.8} />
                   </button>
@@ -672,6 +719,7 @@ export function SettingsView({
                     className="icon-btn"
                     onClick={() => void onUninstallPlugin(pl.id)}
                     title={t('downloads.action.remove')}
+                    aria-label={t('downloads.action.remove')}
                   >
                     <Trash2 size={14} strokeWidth={1.8} />
                   </button>
@@ -690,7 +738,11 @@ export function SettingsView({
                   <input
                     type="password"
                     className="text-input"
-                    placeholder={t('settings.pluginCredentialPlaceholder')}
+                    placeholder={
+                      pl.hasCredential
+                        ? '•••••••• (saved)'
+                        : t('settings.pluginCredentialPlaceholder')
+                    }
                     value={pluginTokens[pl.id] ?? ''}
                     onChange={(e) =>
                       setPluginTokens((prev) => ({ ...prev, [pl.id]: e.target.value }))
@@ -699,18 +751,34 @@ export function SettingsView({
                   <button
                     type="button"
                     className="btn-secondary"
-                    onClick={() =>
-                      void onSetPluginCredential(pl.id, pluginTokens[pl.id] ?? null)
-                    }
+                    disabled={!(pluginTokens[pl.id] ?? '').trim()}
+                    onClick={() => {
+                      const val = (pluginTokens[pl.id] ?? '').trim();
+                      if (!val) return;
+                      void onSetPluginCredential(pl.id, val).then((ok) => {
+                        if (ok !== false) {
+                          setPluginTokens((prev) => ({ ...prev, [pl.id]: '' }));
+                        }
+                      });
+                    }}
                   >
                     {t('settings.pluginSaveToken')}
                   </button>
+                  {pl.hasCredential && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void onSetPluginCredential(pl.id, null)}
+                    >
+                      {t('downloads.action.remove')}
+                    </button>
+                  )}
                 </div>
               )}
 
               {diagPluginId === pl.id && (
                 <pre className="resolver-test-pre" style={{ marginTop: 8 }}>
-                  {diagLines.join('\n')}
+                  {diagLines.length > 0 ? diagLines.join('\n') : '(no logs yet)'}
                 </pre>
               )}
             </div>

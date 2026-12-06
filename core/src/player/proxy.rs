@@ -1,14 +1,33 @@
 use crate::local_library::serve_local_audio_file;
+use crate::plugins::dns::resolve_public_addrs_any_domain;
 use crate::sync_util::RwLockExt;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use reqwest::redirect::Policy;
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use uuid::Uuid;
+
+const MAX_PROXY_ENTRIES: usize = 32;
+const MAX_STREAM_REDIRECTS: usize = 5;
+
+const FORBIDDEN_STREAM_HEADERS: &[&str] = &[
+    "host",
+    "cookie",
+    "authorization",
+    "proxy-authorization",
+    "connection",
+    "transfer-encoding",
+    "content-length",
+    "x-api-token",
+    "x-forwarded-for",
+    "x-real-ip",
+];
 
 #[derive(Debug, Clone)]
 pub enum ProxyTarget {
@@ -17,22 +36,29 @@ pub enum ProxyTarget {
         content_type: Option<String>,
         referer: Option<String>,
         headers: HashMap<String, String>,
+        strict_ssrf: bool,
     },
     LocalFile {
         path: PathBuf,
     },
 }
 
+#[derive(Default)]
+struct ProxyStore {
+    entries: HashMap<String, ProxyTarget>,
+    order: VecDeque<String>,
+}
+
 pub struct StreamProxy {
     client: Client,
-    entries: RwLock<HashMap<String, ProxyTarget>>,
+    store: RwLock<ProxyStore>,
 }
 
 impl StreamProxy {
     pub fn new(client: Client) -> Arc<Self> {
         Arc::new(Self {
             client,
-            entries: RwLock::new(HashMap::new()),
+            store: RwLock::new(ProxyStore::default()),
         })
     }
 
@@ -42,7 +68,7 @@ impl StreamProxy {
         content_type: Option<String>,
         referer: Option<String>,
     ) -> String {
-        self.register_with_headers(upstream_url, content_type, referer, HashMap::new())
+        self.register_with_headers(upstream_url, content_type, referer, HashMap::new(), false)
     }
 
     pub fn register_with_headers(
@@ -51,12 +77,14 @@ impl StreamProxy {
         content_type: Option<String>,
         referer: Option<String>,
         headers: HashMap<String, String>,
+        strict_ssrf: bool,
     ) -> String {
         self.insert_target(ProxyTarget::Remote {
             upstream_url,
             content_type,
             referer,
             headers,
+            strict_ssrf,
         })
     }
 
@@ -66,19 +94,107 @@ impl StreamProxy {
 
     fn insert_target(&self, target: ProxyTarget) -> String {
         let token = Uuid::new_v4().simple().to_string();
-        let mut map = self.entries.write_or_recover();
-        if map.len() > 32 {
-            if let Some(oldest) = map.keys().next().cloned() {
-                map.remove(&oldest);
+        let mut store = self.store.write_or_recover();
+        while store.entries.len() >= MAX_PROXY_ENTRIES {
+            if let Some(oldest) = store.order.pop_front() {
+                store.entries.remove(&oldest);
+            } else {
+                break;
             }
         }
-        map.insert(token.clone(), target);
+        store.entries.insert(token.clone(), target);
+        store.order.push_back(token.clone());
         token
     }
 
     pub fn get(&self, token: &str) -> Option<ProxyTarget> {
-        self.entries.read_or_recover().get(token).cloned()
+        self.store.read_or_recover().entries.get(token).cloned()
     }
+}
+
+async fn send_pinned_public_stream(
+    initial_url: &str,
+    headers: &HashMap<String, String>,
+    referer: Option<&str>,
+    range_header: Option<&str>,
+) -> Result<reqwest::Response, (StatusCode, String)> {
+    let mut url = url::Url::parse(initial_url).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid upstream stream url".into(),
+        )
+    })?;
+
+    for hop in 0..=MAX_STREAM_REDIRECTS {
+        if !matches!(url.scheme(), "https" | "http") {
+            return Err((StatusCode::FORBIDDEN, "unsupported stream scheme".into()));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing stream host".into()))?;
+        let port = url.port_or_known_default().unwrap_or(443);
+        let pinned = resolve_public_addrs_any_domain(host, port)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::FORBIDDEN,
+                    "stream host blocked by SSRF guard".into(),
+                )
+            })?;
+
+        let pinned_client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .resolve_to_addrs(host, &pinned)
+            .build()
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("stream client error: {e}")))?;
+
+        let mut req = pinned_client.get(url.clone()).header(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        );
+        for (k, v) in headers {
+            let lower = k.to_ascii_lowercase();
+            if !FORBIDDEN_STREAM_HEADERS.contains(&lower.as_str()) {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        if let Some(r) = referer {
+            req = req.header("Referer", r);
+        }
+        if let Some(range) = range_header {
+            req = req.header("Range", range);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("upstream stream error: {e}"),
+            )
+        })?;
+
+        if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_STREAM_REDIRECTS {
+                return Err((StatusCode::BAD_GATEWAY, "too many stream redirects".into()));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| (StatusCode::BAD_GATEWAY, "invalid stream redirect".into()))?;
+            url = url.join(loc).map_err(|_| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "invalid stream redirect target".into(),
+                )
+            })?;
+            continue;
+        }
+        return Ok(resp);
+    }
+
+    Err((StatusCode::BAD_GATEWAY, "too many stream redirects".into()))
 }
 
 pub async fn stream_handler(
@@ -98,35 +214,54 @@ pub async fn stream_handler(
             content_type,
             referer,
             headers,
+            strict_ssrf,
         } => {
-            let mut req = proxy.client.get(&upstream_url).header(
-                "User-Agent",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            );
+            let range_str = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
-            for (k, v) in &headers {
-                if !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("cookie") {
-                    req = req.header(k.as_str(), v.as_str());
+            let upstream = if strict_ssrf {
+                match send_pinned_public_stream(
+                    &upstream_url,
+                    &headers,
+                    referer.as_deref(),
+                    range_str,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err((status, msg)) => {
+                        tracing::warn!(token = %token, error = %msg, "strict stream proxy blocked/failed");
+                        return (status, msg).into_response();
+                    }
                 }
-            }
-            if let Some(ref referer) = referer {
-                req = req.header("Referer", referer);
-            }
-            if let Some(range) = req_headers.get(header::RANGE) {
-                if let Ok(r) = range.to_str() {
+            } else {
+                let mut req = proxy.client.get(&upstream_url).header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                );
+
+                for (k, v) in &headers {
+                    let lower = k.to_ascii_lowercase();
+                    if !FORBIDDEN_STREAM_HEADERS.contains(&lower.as_str()) {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                }
+                if let Some(ref referer) = referer {
+                    req = req.header("Referer", referer);
+                }
+                if let Some(r) = range_str {
                     req = req.header("Range", r);
                 }
-            }
 
-            let upstream = match req.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(token = %token, error = %e, "upstream audio stream proxy error");
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        format!("upstream stream error: {e}"),
-                    )
-                        .into_response();
+                match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(token = %token, error = %e, "upstream audio stream proxy error");
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            format!("upstream stream error: {e}"),
+                        )
+                            .into_response();
+                    }
                 }
             };
 

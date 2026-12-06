@@ -231,7 +231,16 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
-    throw new Error(text || `HTTP ${resp.status}`);
+    let message = text;
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown };
+      if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+        message = parsed.error;
+      }
+    } catch {
+      // keep raw text fallback
+    }
+    throw new Error(message || `HTTP ${resp.status}`);
   }
   if (resp.status === 204) {
     return undefined as T;

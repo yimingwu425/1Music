@@ -7,6 +7,7 @@ import { Sidebar } from './components/Sidebar';
 import { ToastStack } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
 import { SharedArtworkProvider } from './motion/SharedArtworkContext';
+import { audioReactiveEngine } from './motion/audioReactive';
 import { useSharedArtwork } from './motion/sharedArtworkStore';
 import { useOverScroll } from './motion/useOverScroll';
 import { useAppStore } from './store/useAppStore';
@@ -181,15 +182,21 @@ function AppInner() {
     [store.plugins],
   );
 
+  const effectiveSearchPlatform: Platform | 'all' =
+    searchPlatform === 'plugin' && !hasEnabledSearchPlugin ? 'all' : searchPlatform;
+
   const handlePrev = useCallback(() => {
+    audioReactiveEngine.resumeIfSuspended();
     void api.playerCommand('prev').catch(() => {});
   }, []);
 
   const handleNext = useCallback(() => {
+    audioReactiveEngine.resumeIfSuspended();
     void api.playerCommand('next').catch(() => {});
   }, []);
 
   const handleRetry = useCallback(() => {
+    audioReactiveEngine.resumeIfSuspended();
     void api.playerCommand('retry').catch(() => {});
   }, []);
 
@@ -287,7 +294,7 @@ function AppInner() {
                   {store.tab === 'search' && (
                     <SearchView
                       query={searchQuery}
-                      platform={searchPlatform}
+                      platform={effectiveSearchPlatform}
                       results={searchResults}
                       hasSearched={hasSearched}
                       loading={searchLoading}
@@ -339,6 +346,7 @@ function AppInner() {
                       openApiUrl={store.openApiUrl}
                       openApiToken={store.openApiToken}
                       onUpdateSettings={store.updateSettings}
+                      onChangePlayQuality={store.changePlayQuality}
                       onSwitchMode={store.switchAppMode}
                       onResyncSources={store.resyncSources}
                       onImportLxScript={store.importLxScript}

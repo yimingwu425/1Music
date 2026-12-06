@@ -63,6 +63,7 @@ export const en: Record<TranslationKey, string> = {
   'discover.topCharts': 'Top Charts',
   'discover.pluginShelf': 'From Plugins',
   'discover.loading': 'Loading discovery feed…',
+  'discover.empty': 'Unable to load discovery feed right now',
   'rankings.title': 'Charts',
   'rankings.subtitle': 'Daily and weekly trending rankings',
   'collection.back': 'Back',

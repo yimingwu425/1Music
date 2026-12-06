@@ -61,6 +61,7 @@ export const zhCN = {
   'discover.topCharts': '官方榜单',
   'discover.pluginShelf': '插件音源推荐',
   'discover.loading': '正在加载发现内容…',
+  'discover.empty': '暂时无法加载推荐内容',
   'rankings.title': '排行榜',
   'rankings.subtitle': '每日与每周实时热度榜单',
   'collection.back': '返回',

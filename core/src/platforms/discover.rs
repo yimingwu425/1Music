@@ -20,10 +20,8 @@ pub async fn fetch_discover_feed(
     client: &Client,
     plugin_collections: Vec<CollectionSummary>,
 ) -> DiscoverFeed {
-    let (playlists, rankings) = tokio::join!(
-        fetch_wy_hot_playlists(client),
-        fetch_wy_rankings(client),
-    );
+    let (playlists, rankings) =
+        tokio::join!(fetch_wy_hot_playlists(client), fetch_wy_rankings(client),);
     let featured = playlists.iter().take(4).cloned().collect();
     DiscoverFeed {
         featured,
@@ -201,6 +199,7 @@ pub async fn fetch_wy_playlist_detail(
     let params = eapi_encrypt("/api/v6/playlist/detail", &payload)?;
     let resp = client
         .post("https://interface.music.163.com/eapi/v6/playlist/detail")
+        .timeout(Duration::from_secs(6))
         .header(
             "User-Agent",
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
@@ -210,6 +209,9 @@ pub async fn fetch_wy_playlist_detail(
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("playlist detail HTTP {}", resp.status().as_u16()));
+    }
 
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
     let pl = val

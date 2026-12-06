@@ -11,11 +11,7 @@ pub const RESOLVER_RESPONSE_PREVIEW_CHARS: usize = 4_096;
 /// - Meting: configured path as entered + `server`, `type=url`, `id`, `br`, `level`, optional `auth`
 /// - CHKSZ: server root or `/api` + `163_music` / `qq_music` / `kugou_music`, `id`/`mid`/`hash`, `apikey`
 /// - UNM: `/match?id=...&server=...` (NetEase only)
-pub fn build_resolver_url(
-    cfg: &ResolverConfig,
-    track: &Track,
-    quality: Quality,
-) -> Option<Url> {
+pub fn build_resolver_url(cfg: &ResolverConfig, track: &Track, quality: Quality) -> Option<Url> {
     let endpoint = cfg.endpoint.trim();
     if endpoint.is_empty() {
         return None;
@@ -152,7 +148,11 @@ pub fn parse_audio_url_from_body(body: &str) -> Option<String> {
         return None;
     }
     // Reject obvious HTML error pages
-    let head = trimmed.chars().take(64).collect::<String>().to_ascii_lowercase();
+    let head = trimmed
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
     if head.starts_with("<!doctype") || head.starts_with("<html") || head.starts_with("<body") {
         return None;
     }
@@ -206,6 +206,14 @@ pub fn redact_credentials(text: &str, cfg: &ResolverConfig) -> String {
         secrets.push(cfg.credential.trim().to_string());
     }
     if let Ok(parsed) = Url::parse(cfg.endpoint.trim()) {
+        if !parsed.username().is_empty() {
+            secrets.push(parsed.username().to_string());
+        }
+        if let Some(pw) = parsed.password() {
+            if !pw.is_empty() {
+                secrets.push(pw.to_string());
+            }
+        }
         const SENSITIVE_KEYS: [&str; 7] = [
             "auth",
             "apikey",
@@ -227,7 +235,9 @@ pub fn redact_credentials(text: &str, cfg: &ResolverConfig) -> String {
     let mut out = text.to_string();
     for secret in secrets {
         let encoded = utf8_percent_encode(&secret, NON_ALPHANUMERIC).to_string();
-        for variant in [&secret, &encoded] {
+        let form_encoded: String =
+            url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+        for variant in [&secret, &encoded, &form_encoded] {
             if !variant.is_empty() {
                 out = out.replace(variant.as_str(), "[redacted]");
             }
@@ -317,7 +327,9 @@ mod tests {
                 .as_deref(),
             Some("https://cdn.example.com/a.flac")
         );
-        assert!(parse_audio_url_from_body(r#"{"pic":"https://cdn.example.com/cover.jpg"}"#).is_none());
+        assert!(
+            parse_audio_url_from_body(r#"{"pic":"https://cdn.example.com/cover.jpg"}"#).is_none()
+        );
         assert!(parse_audio_url_from_body("<html><body>403 Forbidden</body></html>").is_none());
     }
 

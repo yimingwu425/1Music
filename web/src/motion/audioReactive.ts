@@ -2,6 +2,11 @@
  * Lightweight Web Audio API reactive analyser bridging HTMLAudioElement -> FlowingLightCanvas.
  * Mirrors MeloXAudioReactiveRuntime: extracts smooth energy [0..1] and onset beatPulse [0..1]
  * with a gentle synthetic breathing fallback when Web Audio is unavailable or suspended.
+ *
+ * IMPORTANT: Never binds `createMediaElementSource` eagerly before a user gesture, because
+ * routing `<audio>` into a suspended `AudioContext` silences playback in Safari/WKWebView/Chrome.
+ * Instead, `attach()` only records the audio element and `ensureActive()` lazily creates/connects
+ * the graph only after `AudioContext` is running inside a user interaction.
  */
 
 export interface AudioReactiveSample {
@@ -14,22 +19,46 @@ class AudioReactiveEngine {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
-  private attachedEl: HTMLAudioElement | null = null;
+  private pendingEl: HTMLAudioElement | null = null;
+  private connectedEl: HTMLAudioElement | null = null;
   private freqBins: Uint8Array<ArrayBuffer> | null = null;
   private smoothEnergy = 0.25;
   private smoothBeat = 0;
   private prevBass = 0;
 
   attach(audio: HTMLAudioElement | null): void {
-    if (!audio || this.attachedEl === audio) return;
-    if (typeof window === 'undefined') return;
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    if (!audio) {
+      this.dispose();
+      return;
+    }
+    if (this.pendingEl === audio) return;
+    if (this.connectedEl && this.connectedEl !== audio) {
+      this.disconnectNodes();
+    }
+    this.pendingEl = audio;
+  }
 
+  private disconnectNodes(): void {
     try {
-      const ctx = this.ctx ?? new AudioCtx();
+      this.sourceNode?.disconnect();
+      this.analyser?.disconnect();
+    } catch {
+      // ignore disconnect errors
+    }
+    this.sourceNode = null;
+    this.analyser = null;
+    this.connectedEl = null;
+    this.freqBins = null;
+  }
+
+  private connectPendingIfRunning(): void {
+    const audio = this.pendingEl;
+    const ctx = this.ctx;
+    if (!audio || !ctx || ctx.state !== 'running') return;
+    if (this.connectedEl === audio && this.analyser) return;
+
+    this.disconnectNodes();
+    try {
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       analyser.smoothingTimeConstant = 0.82;
@@ -38,21 +67,41 @@ class AudioReactiveEngine {
       source.connect(analyser);
       analyser.connect(ctx.destination);
 
-      this.ctx = ctx;
       this.analyser = analyser;
       this.sourceNode = source;
-      this.attachedEl = audio;
+      this.connectedEl = audio;
       this.freqBins = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
     } catch {
       // Fallback gracefully if MediaElementAudioSourceNode already bound or unsupported (e.g. jsdom)
-      this.analyser = null;
-      this.sourceNode = null;
+      this.disconnectNodes();
     }
   }
 
   resumeIfSuspended(): void {
-    if (this.ctx && this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
+    if (typeof window === 'undefined' || !this.pendingEl) return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      if (!this.ctx || this.ctx.state === 'closed') {
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx.state === 'running') {
+        this.connectPendingIfRunning();
+      } else if (this.ctx.state === 'suspended') {
+        void this.ctx
+          .resume()
+          .then(() => {
+            this.connectPendingIfRunning();
+          })
+          .catch(() => {
+            // Keep audio routed natively if autoplay policy refuses Web Audio
+          });
+      }
+    } catch {
+      // ignore in restricted environments
     }
   }
 
@@ -69,7 +118,7 @@ class AudioReactiveEngine {
 
     if (this.analyser && this.freqBins && this.ctx && this.ctx.state === 'running') {
       this.analyser.getByteFrequencyData(this.freqBins);
-      // Bass bins (0..10) + low-mid (10..36)
+      // Bass bins (0..10) + low-mid (10..48)
       let bassSum = 0;
       const bassCount = Math.min(10, this.freqBins.length);
       for (let i = 0; i < bassCount; i++) bassSum += this.freqBins[i];
@@ -109,12 +158,8 @@ class AudioReactiveEngine {
   }
 
   dispose(): void {
-    try {
-      this.sourceNode?.disconnect();
-      this.analyser?.disconnect();
-    } catch {
-      // ignore
-    }
+    this.disconnectNodes();
+    this.pendingEl = null;
   }
 }
 

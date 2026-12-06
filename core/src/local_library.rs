@@ -1,4 +1,6 @@
-use crate::models::{format_play_time, format_size, LyricBundle, Platform, Quality, QualityInfo, Track};
+use crate::models::{
+    format_play_time, format_size, LyricBundle, Platform, Quality, QualityInfo, Track,
+};
 use crate::storage::Storage;
 use crate::sync_util::RwLockExt;
 use axum::body::Body;
@@ -24,18 +26,22 @@ struct LocalEntry {
     lyrics: LyricBundle,
 }
 
+#[derive(Debug, Default)]
+struct LocalIndex {
+    entries: HashMap<String, LocalEntry>,
+    ordered_ids: Vec<String>,
+}
+
 pub struct LocalLibrary {
     storage: Arc<Storage>,
-    entries: RwLock<HashMap<String, LocalEntry>>,
-    ordered_ids: RwLock<Vec<String>>,
+    index: RwLock<LocalIndex>,
 }
 
 impl LocalLibrary {
     pub fn new(storage: Arc<Storage>) -> Arc<Self> {
         Arc::new(Self {
             storage,
-            entries: RwLock::new(HashMap::new()),
-            ordered_ids: RwLock::new(Vec::new()),
+            index: RwLock::new(LocalIndex::default()),
         })
     }
 
@@ -61,34 +67,51 @@ impl LocalLibrary {
             }
         }
 
-        *self.entries.write_or_recover() = map;
-        *self.ordered_ids.write_or_recover() = order;
+        let mut guard = self.index.write_or_recover();
+        guard.entries = map;
+        guard.ordered_ids = order;
         tracks
     }
 
     pub fn list_tracks(&self) -> Vec<Track> {
-        let order = self.ordered_ids.read_or_recover();
-        if order.is_empty() {
-            drop(order);
+        let guard = self.index.read_or_recover();
+        if guard.ordered_ids.is_empty() {
+            drop(guard);
             return self.scan();
         }
-        let map = self.entries.read_or_recover();
-        order
+        guard
+            .ordered_ids
             .iter()
-            .filter_map(|id| map.get(id).map(|e| e.track.clone()))
+            .filter_map(|id| guard.entries.get(id).map(|e| e.track.clone()))
             .collect()
     }
 
     pub fn get_path(&self, id: &str) -> Option<PathBuf> {
-        self.entries
+        let found = self
+            .index
             .read_or_recover()
+            .entries
             .get(id)
-            .map(|e| e.path.clone())
+            .map(|e| e.path.clone());
+        if found.is_some() {
+            return found;
+        }
+        if self.index.read_or_recover().ordered_ids.is_empty() {
+            let _ = self.scan();
+            return self
+                .index
+                .read_or_recover()
+                .entries
+                .get(id)
+                .map(|e| e.path.clone());
+        }
+        None
     }
 
     pub fn get_lyrics(&self, id: &str) -> Option<LyricBundle> {
-        self.entries
+        self.index
             .read_or_recover()
+            .entries
             .get(id)
             .map(|e| e.lyrics.clone())
             .filter(|l| !l.lyric.trim().is_empty())
@@ -107,6 +130,22 @@ impl LocalLibrary {
     }
 }
 
+pub fn is_safe_local_audio_path(path: &Path, root: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if !AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_file) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    canon_file.is_file() && canon_file.starts_with(&canon_root)
+}
+
 fn collect_audio_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_FILES {
         return;
@@ -118,10 +157,16 @@ fn collect_audio_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if out.len() >= MAX_SCAN_FILES {
             break;
         }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_audio_files(&path, depth + 1, out);
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 if AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
                     out.push(path);
@@ -259,24 +304,43 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
 
     if let Some(range_val) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some((start, end)) = parse_byte_range(range_val, total_len) {
-            let chunk_len = end - start + 1;
-            if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-                return (StatusCode::RANGE_NOT_SATISFIABLE, "seek failed").into_response();
-            }
-            let mut buf = vec![0u8; chunk_len.min(8 * 1024 * 1024) as usize];
-            let actual_end = start + buf.len() as u64 - 1;
-            if file.read_exact(&mut buf).await.is_err() {
-                return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
-            }
-            if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{actual_end}/{total_len}")) {
+        let Some((start, end)) = parse_byte_range(range_val, total_len) else {
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
                 headers.insert(header::CONTENT_RANGE, hv);
             }
-            if let Ok(hv) = HeaderValue::from_str(&buf.len().to_string()) {
-                headers.insert(header::CONTENT_LENGTH, hv);
+            return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
+        };
+        let chunk_len = end - start + 1;
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                headers.insert(header::CONTENT_RANGE, hv);
             }
-            return (StatusCode::PARTIAL_CONTENT, headers, Body::from(buf)).into_response();
+            return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
         }
+        if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+            headers.insert(header::CONTENT_RANGE, hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(&chunk_len.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, hv);
+        }
+        let limited = file.take(chunk_len);
+        let stream = futures_util::stream::unfold(limited, |mut f| async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            match f.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok::<Vec<u8>, std::io::Error>(buf), f))
+                }
+                Err(e) => Some((Err(e), f)),
+            }
+        });
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            headers,
+            Body::from_stream(stream),
+        )
+            .into_response();
     }
 
     let stream = futures_util::stream::unfold(file, |mut f| async move {
@@ -300,9 +364,11 @@ fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
     }
-    let spec = header_val.strip_prefix("bytes=")?;
+    let spec = header_val.trim().strip_prefix("bytes=")?;
     let first = spec.split(',').next()?.trim();
     let (s, e) = first.split_once('-')?;
+    let s = s.trim();
+    let e = e.trim();
     if s.is_empty() {
         let suffix: u64 = e.parse().ok()?;
         if suffix == 0 {
@@ -372,5 +438,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&partial_bytes[..], b"abcdefghij");
+
+        // Unsatisfiable range returns 416 with Content-Range: bytes */<total>
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::RANGE, HeaderValue::from_static("bytes=999-1000"));
+        let bad_resp = serve_local_audio_file(&audio_path, &bad_headers).await;
+        assert_eq!(bad_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            bad_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */36"
+        );
     }
 }

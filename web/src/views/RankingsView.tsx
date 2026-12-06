@@ -11,13 +11,17 @@ interface RankingsViewProps {
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
+let cachedRankings: CollectionSummary[] | null = null;
+
 export function RankingsView({
   liquidGlassEnabled,
   onOpenCollection,
   t,
 }: RankingsViewProps) {
-  const [rankings, setRankings] = useState<CollectionSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [rankings, setRankings] = useState<CollectionSummary[]>(() => cachedRankings ?? []);
+  const [loading, setLoading] = useState(!cachedRankings);
+  const [failed, setFailed] = useState(false);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
 
   useEffect(() => {
@@ -25,10 +29,16 @@ export function RankingsView({
     api
       .streamingRankings()
       .then((res) => {
-        if (!cancelled) setRankings(res.rankings);
+        if (!cancelled) {
+          cachedRankings = res.rankings;
+          setRankings(res.rankings);
+          setFailed(false);
+        }
       })
       .catch(() => {
-        if (!cancelled) setRankings([]);
+        if (!cancelled && !cachedRankings) {
+          setFailed(true);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -36,7 +46,7 @@ export function RankingsView({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadSeq]);
 
   return (
     <section aria-label={t('rankings.title')} data-testid="rankings-view">
@@ -47,10 +57,25 @@ export function RankingsView({
         </div>
       </div>
 
-      {loading ? (
+      {loading && rankings.length === 0 ? (
         <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
           <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
           <p>{t('discover.loading')}</p>
+        </LiquidGlassSurface>
+      ) : failed && rankings.length === 0 ? (
+        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+          <p>{t('discover.empty')}</p>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setLoading(true);
+              setFailed(false);
+              setReloadSeq((n) => n + 1);
+            }}
+          >
+            {t('player.retry')}
+          </button>
         </LiquidGlassSurface>
       ) : (
         <div className="collection-grid">

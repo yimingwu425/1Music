@@ -105,14 +105,31 @@ impl Storage {
             ",
         )?;
         // Safe forward migrations for existing databases created prior to v0.3
-        let _ = conn.execute(
-            "ALTER TABLE source_scripts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE source_scripts ADD COLUMN origin TEXT NOT NULL DEFAULT 'synced'",
-            [],
-        );
+        let mut existing_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(source_scripts)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for c in cols {
+                existing_cols.insert(c?);
+            }
+        }
+        if !existing_cols.contains("enabled") {
+            conn.execute(
+                "ALTER TABLE source_scripts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("origin") {
+            conn.execute(
+                "ALTER TABLE source_scripts ADD COLUMN origin TEXT NOT NULL DEFAULT 'synced'",
+                [],
+            )?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             default_download_dir,
@@ -235,10 +252,16 @@ impl Storage {
                 put("app_mode", val)?;
             }
             if let Some(v) = patch.third_party_resolvers_enabled {
-                put("third_party_resolvers_enabled", if v { "true" } else { "false" })?;
+                put(
+                    "third_party_resolvers_enabled",
+                    if v { "true" } else { "false" },
+                )?;
             }
             if let Some(v) = patch.third_party_membership_only {
-                put("third_party_membership_only", if v { "true" } else { "false" })?;
+                put(
+                    "third_party_membership_only",
+                    if v { "true" } else { "false" },
+                )?;
             }
             if let Some(v) = patch.reduce_motion {
                 put("reduce_motion", if v { "true" } else { "false" })?;
@@ -420,10 +443,17 @@ impl Storage {
 
         if let Some((existing_id, existing_hash)) = existing {
             if existing_hash == record.content_hash {
-                conn.execute(
-                    "UPDATE source_scripts SET updated_at = ?1, declared_platforms = ?2, init_error = ?3 WHERE id = ?4",
-                    params![record.updated_at, platforms_json, record.init_error, existing_id],
-                )?;
+                if record.origin == "imported" {
+                    conn.execute(
+                        "UPDATE source_scripts SET updated_at = ?1, declared_platforms = ?2, init_error = ?3, enabled = 1 WHERE id = ?4",
+                        params![record.updated_at, platforms_json, record.init_error, existing_id],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE source_scripts SET updated_at = ?1, declared_platforms = ?2, init_error = ?3 WHERE id = ?4",
+                        params![record.updated_at, platforms_json, record.init_error, existing_id],
+                    )?;
+                }
                 return Ok("unchanged");
             }
             conn.execute(
@@ -444,16 +474,18 @@ impl Storage {
             return Ok("updated");
         }
 
-        // Deduplicate by content_hash across repos (custom imports may coexist if different hash)
-        let dup_hash: Option<String> = conn
-            .query_row(
-                "SELECT id FROM source_scripts WHERE content_hash = ?1",
-                params![record.content_hash],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if dup_hash.is_some() {
-            return Ok("unchanged");
+        // Deduplicate by content_hash only across synced scripts so explicit custom imports never collide
+        if record.origin != "imported" {
+            let dup_hash: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM source_scripts WHERE content_hash = ?1 AND origin = 'synced'",
+                    params![record.content_hash],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if dup_hash.is_some() {
+                return Ok("unchanged");
+            }
         }
 
         conn.execute(
@@ -615,7 +647,9 @@ impl Storage {
         let mut map: HashMap<ResolverKind, ResolverConfig> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare("SELECT kind, config_json FROM resolver_configs") {
             let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .ok()
                 .into_iter()
                 .flatten()
@@ -644,9 +678,13 @@ impl Storage {
         sanitized.endpoint = sanitized.endpoint.trim().to_string();
         sanitized.credential = sanitized.credential.trim().to_string();
         sanitized.unm_servers = sanitized.unm_servers.trim().to_string();
-        // Clearing endpoint disables non-default resolvers
-        if sanitized.endpoint.is_empty() && sanitized.kind != ResolverKind::Chksz {
-            sanitized.enabled = false;
+        // Restore default CHKSZ endpoint if left empty, or disable other empty resolvers
+        if sanitized.endpoint.is_empty() {
+            if sanitized.kind == ResolverKind::Chksz {
+                sanitized.endpoint = ResolverConfig::default_for(ResolverKind::Chksz).endpoint;
+            } else {
+                sanitized.enabled = false;
+            }
         }
         let json = serde_json::to_string(&sanitized).unwrap_or_default();
         let conn = self.conn.lock_or_recover();
@@ -732,10 +770,14 @@ impl Storage {
     pub fn delete_plugin_record(&self, plugin_id: &str) -> rusqlite::Result<bool> {
         let conn = self.conn.lock_or_recover();
         let rows = conn.execute("DELETE FROM plugins WHERE id = ?1", params![plugin_id])?;
-        let _ = conn.execute(
+        conn.execute(
             "DELETE FROM plugin_credentials WHERE plugin_id = ?1",
             params![plugin_id],
-        );
+        )?;
+        conn.execute(
+            "DELETE FROM plugin_storage WHERE plugin_id = ?1",
+            params![plugin_id],
+        )?;
         Ok(rows > 0)
     }
 
@@ -751,7 +793,11 @@ impl Storage {
         .flatten()
     }
 
-    pub fn set_plugin_credential(&self, plugin_id: &str, secret_json: &str) -> rusqlite::Result<()> {
+    pub fn set_plugin_credential(
+        &self,
+        plugin_id: &str,
+        secret_json: &str,
+    ) -> rusqlite::Result<()> {
         let conn = self.conn.lock_or_recover();
         conn.execute(
             "INSERT OR REPLACE INTO plugin_credentials (plugin_id, secret_json, updated_at) VALUES (?1, ?2, ?3)",
@@ -805,7 +851,7 @@ impl Storage {
                 params![plugin_id, key],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| e.to_string())?;
         if count >= 64 {
             return Err("storage key count limit (64) exceeded".into());
         }
@@ -815,7 +861,7 @@ impl Storage {
                 params![plugin_id, key],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| e.to_string())?;
         if total_bytes as usize + value.len() > 64 * 1024 {
             return Err("storage total size limit (64 KiB) exceeded".into());
         }

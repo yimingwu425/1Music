@@ -106,6 +106,9 @@ pub fn validate_domain(host: &str) -> Result<String, String> {
     let lower = host.trim().to_ascii_lowercase();
     if lower.is_empty()
         || lower.len() > 253
+        || lower.starts_with('.')
+        || lower.ends_with('.')
+        || lower.contains("..")
         || lower.contains("://")
         || lower.contains('/')
         || lower.contains(':')
@@ -117,13 +120,33 @@ pub fn validate_domain(host: &str) -> Result<String, String> {
         return Err(format!("invalid network domain: {host}"));
     }
     if lower.parse::<std::net::IpAddr>().is_ok() {
-        return Err(format!("raw IP addresses are forbidden in networkDomains: {host}"));
+        return Err(format!(
+            "raw IP addresses are forbidden in networkDomains: {host}"
+        ));
     }
-    let valid = lower
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
-    if !valid || !lower.contains('.') {
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
         return Err(format!("invalid domain syntax: {host}"));
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!("invalid domain label in networkDomains: {host}"));
+        }
+    }
+    // Reject numeric/hex/octal TLDs (which cover non-canonical IP literals like 1.1 or 0x7f.1)
+    let tld = labels.last().copied().unwrap_or("");
+    if tld.bytes().all(|b| b.is_ascii_digit())
+        || tld.starts_with("0x")
+        || !tld.bytes().any(|b| b.is_ascii_lowercase())
+    {
+        return Err(format!("invalid TLD in networkDomains: {host}"));
     }
     Ok(lower)
 }
@@ -149,7 +172,9 @@ pub fn read_plugin_archive(archive_bytes: &[u8]) -> Result<PluginPackage, String
     let mut total_uncompressed = 0usize;
 
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| format!("zip entry error: {e}"))?;
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| format!("zip entry error: {e}"))?;
         if entry.is_dir() {
             continue;
         }
@@ -180,7 +205,10 @@ pub fn read_plugin_archive(archive_bytes: &[u8]) -> Result<PluginPackage, String
         serde_json::from_str(&manifest_json).map_err(|e| format!("invalid manifest.json: {e}"))?;
 
     if manifest.api_version != 1 {
-        return Err(format!("unsupported plugin apiVersion: {}", manifest.api_version));
+        return Err(format!(
+            "unsupported plugin apiVersion: {}",
+            manifest.api_version
+        ));
     }
     validate_plugin_id(&manifest.id)?;
     if manifest.name.trim().is_empty() || manifest.name.len() > 80 {
@@ -188,6 +216,12 @@ pub fn read_plugin_archive(archive_bytes: &[u8]) -> Result<PluginPackage, String
     }
     if manifest.version.trim().is_empty() || manifest.version.len() > 32 {
         return Err("invalid plugin version".into());
+    }
+    if manifest.description.len() > 512 {
+        return Err("plugin description exceeds 512 bytes".into());
+    }
+    if manifest.author.len() > 128 {
+        return Err("plugin author exceeds 128 bytes".into());
     }
     let entry_path = validate_safe_entry_path(&manifest.entry)?;
     manifest.entry = entry_path.clone();
@@ -208,6 +242,41 @@ pub fn read_plugin_archive(archive_bytes: &[u8]) -> Result<PluginPackage, String
     manifest.network_domains = clean_domains;
 
     if let Some(ref mut auth) = manifest.authentication {
+        if !matches!(
+            auth.auth_type.as_str(),
+            "apiToken" | "oauth2Pkce" | "session"
+        ) {
+            return Err(format!(
+                "unsupported plugin authentication type: {}",
+                auth.auth_type
+            ));
+        }
+        if let Some(ref header) = auth.header {
+            let lower = header.trim().to_ascii_lowercase();
+            let valid_hdr = !lower.is_empty()
+                && lower.len() <= 64
+                && lower
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            const DISALLOWED_AUTH_HEADERS: &[&str] = &[
+                "cookie",
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+                "proxy-authorization",
+                "x-forwarded-for",
+                "x-real-ip",
+            ];
+            if !valid_hdr || DISALLOWED_AUTH_HEADERS.contains(&lower.as_str()) {
+                return Err(format!("invalid authentication header: {header}"));
+            }
+        }
+        if let Some(ref prefix) = auth.prefix {
+            if prefix.len() > 64 || prefix.contains('\r') || prefix.contains('\n') {
+                return Err("invalid authentication prefix".into());
+            }
+        }
         let mut clean_auth_domains = Vec::new();
         for d in &auth.domains {
             let norm = validate_domain(d)?;
@@ -269,7 +338,10 @@ pub(crate) mod tests {
             "capabilities": ["search", "playback"],
             "networkDomains": ["api.example.com"]
         }"#;
-        let bytes = build_test_zip(manifest, "globalThis.meloxPlugin = { search: () => ({ items: [] }) };");
+        let bytes = build_test_zip(
+            manifest,
+            "globalThis.meloxPlugin = { search: () => ({ items: [] }) };",
+        );
         let pkg = read_plugin_archive(&bytes).unwrap();
         assert_eq!(pkg.manifest.id, "plugin:demo.tone");
         assert_eq!(pkg.manifest.network_domains, vec!["api.example.com"]);

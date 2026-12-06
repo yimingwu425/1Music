@@ -113,7 +113,8 @@ impl PluginHttpBroker {
             self.authorize_url(&url, wants_credential)?;
             let host = url.host_str().ok_or_else(|| "INVALID_URL".to_string())?;
             let port = url.port_or_known_default().unwrap_or(443);
-            let pinned_addrs = resolve_public_addrs(host, port, &self.manifest.network_domains).await?;
+            let pinned_addrs =
+                resolve_public_addrs(host, port, &self.manifest.network_domains).await?;
 
             // Build ephemeral client pinned to the exact validated public IPs (defeats DNS rebinding)
             let client = Client::builder()
@@ -126,14 +127,7 @@ impl PluginHttpBroker {
                 .build()
                 .map_err(|_| "NETWORK_REQUEST_FAILED".to_string())?;
 
-            let mut builder = client
-                .request(method.clone(), url.clone())
-                .header("User-Agent", "1Music-PluginHost/1");
-            for (k, v) in &custom_headers {
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-
-            if wants_credential {
+            let injected_auth_header = if wants_credential {
                 let auth = self
                     .manifest
                     .authentication
@@ -147,9 +141,35 @@ impl PluginHttpBroker {
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "AUTHENTICATION_REQUIRED".to_string())?;
-                let header_name = auth.header.as_deref().unwrap_or("Authorization");
+                let header_name = auth.header.as_deref().unwrap_or("Authorization").trim();
+                let lower_hdr = header_name.to_ascii_lowercase();
+                if lower_hdr != "authorization" && FORBIDDEN_HEADERS.contains(&lower_hdr.as_str()) {
+                    return Err("FORBIDDEN_HEADER".into());
+                }
                 let prefix = auth.prefix.as_deref().unwrap_or("Bearer ");
-                builder = builder.header(header_name, format!("{prefix}{token}"));
+                Some((
+                    header_name.to_string(),
+                    lower_hdr,
+                    format!("{prefix}{token}"),
+                ))
+            } else {
+                None
+            };
+
+            let mut builder = client
+                .request(method.clone(), url.clone())
+                .header("User-Agent", "1Music-PluginHost/1");
+            for (k, v) in &custom_headers {
+                if let Some((_, ref auth_lower, _)) = injected_auth_header {
+                    if k.eq_ignore_ascii_case(auth_lower) {
+                        return Err("FORBIDDEN_HEADER".into());
+                    }
+                }
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+
+            if let Some((hdr_name, _, hdr_val)) = injected_auth_header {
+                builder = builder.header(hdr_name.as_str(), hdr_val);
             }
 
             if matches!(method, Method::POST | Method::PUT | Method::DELETE) && !body.is_empty() {

@@ -131,6 +131,7 @@ export function FlowingLightCanvas({
   const currentPaletteRef = useRef<FlowingPalette>(fallbackPaletteForSeed(seed));
   const playingRef = useRef(isPlaying);
   const reduceMotionRef = useRef(reduceMotion);
+  const redrawRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     playingRef.current = isPlaying;
@@ -138,6 +139,7 @@ export function FlowingLightCanvas({
 
   useEffect(() => {
     reduceMotionRef.current = reduceMotion;
+    redrawRef.current?.();
   }, [reduceMotion]);
 
   useEffect(() => {
@@ -145,6 +147,14 @@ export function FlowingLightCanvas({
     void extractFlowingPalette(artworkUrl, seed).then((palette) => {
       if (!cancelled) {
         targetPaletteRef.current = palette;
+        if (reduceMotionRef.current) {
+          // Snap immediately and request a single static redraw under reduced motion
+          currentPaletteRef.current = {
+            colors: palette.colors.map((c) => [...c] as [number, number, number]),
+            average: [...palette.average] as [number, number, number],
+          };
+          redrawRef.current?.();
+        }
       }
     });
     return () => {
@@ -157,6 +167,28 @@ export function FlowingLightCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    let cachedW = 360;
+    let cachedH = 240;
+    const syncSizeFromRect = (width: number, height: number) => {
+      cachedW = Math.max(240, Math.min(720, Math.round(width * 0.45)));
+      cachedH = Math.max(180, Math.min(480, Math.round(height * 0.45)));
+    };
+    const initRect = canvas.getBoundingClientRect();
+    if (initRect.width > 0 && initRect.height > 0) {
+      syncSizeFromRect(initRect.width, initRect.height);
+    }
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const entry = entries[0];
+            if (!entry) return;
+            syncSizeFromRect(entry.contentRect.width, entry.contentRect.height);
+            if (reduceMotionRef.current) redrawRef.current?.();
+          })
+        : null;
+    resizeObserver?.observe(canvas);
+
     const gl = canvas.getContext('webgl2', {
       alpha: false,
       antialias: false,
@@ -168,15 +200,25 @@ export function FlowingLightCanvas({
     if (!gl) {
       // Graceful Canvas 2D gradient fallback when WebGL2 is unavailable
       const ctx2d = canvas.getContext('2d');
-      if (!ctx2d) return;
+      if (!ctx2d) {
+        resizeObserver?.disconnect();
+        return;
+      }
+      canvas.width = 240;
+      canvas.height = 160;
       let raf = 0;
       let phase = 0;
+      let lastTs = performance.now();
+
       const draw2d = (ts: number) => {
-        const w = (canvas.width = 240);
-        const h = (canvas.height = 160);
+        raf = 0;
+        const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+        lastTs = ts;
+        const w = canvas.width;
+        const h = canvas.height;
         const sample = audioReactiveEngine.sample(playingRef.current, ts / 1000);
         if (!reduceMotionRef.current) {
-          phase = (phase + 0.012 * (0.45 + sample.energy)) % (Math.PI * 8);
+          phase = (phase + dt * 0.72 * (0.45 + sample.energy)) % (Math.PI * 8);
         }
         const pal = targetPaletteRef.current;
         const [ar, ag, ab] = pal.average;
@@ -187,28 +229,57 @@ export function FlowingLightCanvas({
           const cy = (0.5 + 0.32 * Math.cos(phase * 0.35 + i * 1.1)) * h;
           const [r, g, b] = pal.colors[i] ?? pal.average;
           const grad = ctx2d.createRadialGradient(cx, cy, 4, cx, cy, w * 0.65);
-          grad.addColorStop(0, `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, 0.58)`);
+          grad.addColorStop(
+            0,
+            `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, 0.58)`,
+          );
           grad.addColorStop(1, 'rgba(0,0,0,0)');
           ctx2d.fillStyle = grad;
           ctx2d.fillRect(0, 0, w, h);
         }
         if (!reduceMotionRef.current) raf = requestAnimationFrame(draw2d);
       };
-      raf = requestAnimationFrame(draw2d);
-      return () => cancelAnimationFrame(raf);
+
+      const schedule2d = () => {
+        if (!raf) {
+          lastTs = performance.now();
+          raf = requestAnimationFrame(draw2d);
+        }
+      };
+      redrawRef.current = schedule2d;
+      schedule2d();
+
+      return () => {
+        redrawRef.current = null;
+        if (raf) cancelAnimationFrame(raf);
+        resizeObserver?.disconnect();
+      };
     }
 
     const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
     const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
-    if (!vs || !fs) return;
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      resizeObserver?.disconnect();
+      return;
+    }
 
     const program = gl.createProgram();
-    if (!program) return;
+    if (!program) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      resizeObserver?.disconnect();
+      return;
+    }
     gl.attachShader(program, vs);
     gl.attachShader(program, fs);
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
       gl.deleteProgram(program);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      resizeObserver?.disconnect();
       return;
     }
 
@@ -236,20 +307,19 @@ export function FlowingLightCanvas({
     };
 
     let rafId = 0;
+    let contextLost = false;
     let phase = 0;
     let lastTs = performance.now();
 
     const render = (now: number) => {
+      rafId = 0;
+      if (contextLost || gl.isContextLost()) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
 
-      // Render at half-resolution (smooth mesh needs no per-pixel sharpness, keeps GPU < 1ms/frame)
-      const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(240, Math.min(720, Math.round(rect.width * 0.45)));
-      const targetH = Math.max(180, Math.min(480, Math.round(rect.height * 0.45)));
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
+      if (canvas.width !== cachedW || canvas.height !== cachedH) {
+        canvas.width = cachedW;
+        canvas.height = cachedH;
       }
 
       const sample = audioReactiveEngine.sample(playingRef.current, now / 1000);
@@ -261,7 +331,7 @@ export function FlowingLightCanvas({
       // Smoothly cross-fade palette colors when switching tracks
       const cur = currentPaletteRef.current;
       const tgt = targetPaletteRef.current;
-      const blend = Math.min(1, dt * 3.5);
+      const blend = reduceMotionRef.current ? 1 : Math.min(1, dt * 3.5);
       for (let i = 0; i < 9; i++) {
         cur.colors[i][0] += (tgt.colors[i][0] - cur.colors[i][0]) * blend;
         cur.colors[i][1] += (tgt.colors[i][1] - cur.colors[i][1]) * blend;
@@ -294,14 +364,43 @@ export function FlowingLightCanvas({
       }
     };
 
-    rafId = requestAnimationFrame(render);
+    const scheduleRender = () => {
+      if (!rafId && !contextLost) {
+        lastTs = performance.now();
+        rafId = requestAnimationFrame(render);
+      }
+    };
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      contextLost = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    const onContextRestored = () => {
+      contextLost = false;
+      scheduleRender();
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost);
+    canvas.addEventListener('webglcontextrestored', onContextRestored);
+
+    redrawRef.current = scheduleRender;
+    scheduleRender();
 
     return () => {
-      cancelAnimationFrame(rafId);
-      gl.deleteBuffer(buf);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-      gl.deleteProgram(program);
+      redrawRef.current = null;
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored);
+      if (rafId) cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
+      if (!gl.isContextLost()) {
+        gl.deleteBuffer(buf);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        gl.deleteProgram(program);
+      }
     };
   }, [enabled]);
 

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -153,6 +154,8 @@ export function PlayDetailView({
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const dragStartYRef = useRef<number | null>(null);
+  const dragStartProgressRef = useRef(1);
+  const activePointerIdRef = useRef<number | null>(null);
   const progressRef = useRef(0);
   const closingRef = useRef(false);
   const prevActiveIndexRef = useRef(-1);
@@ -179,9 +182,16 @@ export function PlayDetailView({
 
   const driverRef = useRef<SpringDriver | null>(null);
 
-  // Mount entrance spring + shared artwork morph from PlayBar
+  // Set initial frame synchronously before paint to prevent a 1-frame full-opacity flash
+  useLayoutEffect(() => {
+    applyMasterProgress(reduceMotion ? 1 : 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Mount entrance spring + shared artwork morph from PlayBar + modal focus
   useEffect(() => {
-    const driver = new SpringDriver(0, applyMasterProgress);
+    overlayRef.current?.focus({ preventScroll: true });
+    const driver = new SpringDriver(reduceMotion ? 1 : 0, applyMasterProgress);
     driverRef.current = driver;
     if (track?.picUrl) {
       flyArtwork({
@@ -225,6 +235,7 @@ export function PlayDetailView({
       onClose();
       return;
     }
+    driver.setValue(progressRef.current);
     driver.animateTo(0, playerSettleSpring(Math.round(transitionMs * 0.85)), {
       onComplete: () => {
         onClose();
@@ -234,25 +245,33 @@ export function PlayDetailView({
 
   // Interactive drag-down-to-dismiss on the top pill handle (SeekableTransitionState equivalent)
   const handleDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (closingRef.current) return;
+    if (closingRef.current || e.button !== 0 || activePointerIdRef.current !== null) return;
+    activePointerIdRef.current = e.pointerId;
     dragStartYRef.current = e.clientY;
-    driverRef.current?.stop();
+    dragStartProgressRef.current = progressRef.current;
+    driverRef.current?.setValue(progressRef.current);
     e.currentTarget.setPointerCapture(e.pointerId);
   };
 
   const handleDragMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (dragStartYRef.current === null) return;
+    if (dragStartYRef.current === null || activePointerIdRef.current !== e.pointerId) return;
     const dy = Math.max(0, e.clientY - dragStartYRef.current);
-    const nextProgress = Math.max(0, 1 - dy / 340);
+    const nextProgress = Math.max(0, Math.min(1, dragStartProgressRef.current - dy / 340));
+    driverRef.current?.setValue(nextProgress);
     applyMasterProgress(nextProgress);
   };
 
-  const handleDragEnd = () => {
-    if (dragStartYRef.current === null) return;
+  const handleDragEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragStartYRef.current === null || activePointerIdRef.current !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    activePointerIdRef.current = null;
     dragStartYRef.current = null;
     if (progressRef.current < 0.72) {
       triggerClose();
     } else {
+      driverRef.current?.setValue(progressRef.current);
       driverRef.current?.animateTo(1, playerSettleSpring(Math.round(transitionMs * 0.75)), {
         reduceMotion,
       });
@@ -286,6 +305,10 @@ export function PlayDetailView({
   }, [lines, progress]);
 
   useEffect(() => {
+    prevActiveIndexRef.current = -1;
+  }, [track?.id]);
+
+  useEffect(() => {
     if (activeIndex >= 0 && prevActiveIndexRef.current >= 0 && activeIndex !== prevActiveIndexRef.current) {
       setScrollDir(activeIndex > prevActiveIndexRef.current ? 1 : -1);
     }
@@ -308,6 +331,7 @@ export function PlayDetailView({
         ? 'LOSSLESS · FLAC'
         : `${qualityLabel(displayQuality)} · ${t(`search.platform.${track.source}` as TranslationKey)}`;
   const heroHidden = hiddenKeys.has('detail-hero-artwork');
+  const safeBgUrl = track.picUrl ? `url("${track.picUrl.replace(/"/g, '\\"')}")` : undefined;
 
   return (
     <div
@@ -316,6 +340,7 @@ export function PlayDetailView({
       role="dialog"
       aria-modal="true"
       aria-label={track.name}
+      tabIndex={-1}
       data-testid="play-detail-overlay"
     >
       {/* Audio-reactive WebGL2 Flowing Light shader background (with blurred artwork fallback) */}
@@ -328,16 +353,16 @@ export function PlayDetailView({
           reduceMotion={reduceMotion}
         />
       ) : (
-        track.picUrl && (
+        safeBgUrl && (
           <>
             <div
               className="play-detail-bg play-detail-bg-a"
-              style={{ backgroundImage: `url(${track.picUrl})` }}
+              style={{ backgroundImage: safeBgUrl }}
               aria-hidden="true"
             />
             <div
               className="play-detail-bg play-detail-bg-b"
-              style={{ backgroundImage: `url(${track.picUrl})` }}
+              style={{ backgroundImage: safeBgUrl }}
               aria-hidden="true"
             />
           </>
@@ -532,10 +557,12 @@ export function PlayDetailView({
                   ref={isActive ? activeLineRef : undefined}
                   type="button"
                   className={`lyric-line ${depthClass}`}
-                  style={{
-                    filter: `blur(${blurPx.toFixed(2)}px)`,
-                    transitionDelay: `${cascadeDelayMs}ms`,
-                  }}
+                  style={
+                    {
+                      '--lyric-blur': `${blurPx.toFixed(2)}px`,
+                      transitionDelay: `${cascadeDelayMs}ms`,
+                    } as React.CSSProperties
+                  }
                   onClick={() => onSeek(line.time)}
                 >
                   <span

@@ -35,7 +35,13 @@ export function PlayPauseMorphButton({
   const lastTapRef = useRef<number>(0);
   const targetRef = useRef<boolean>(isPlaying);
   const timerRef = useRef<number | null>(null);
+  const reconcileTimerRef = useRef<number | null>(null);
+  const isPlayingRef = useRef(isPlaying);
   const [displayPlaying, setDisplayPlaying] = useState(isPlaying);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
 
   const runMorph = (nextPlaying: boolean, fromTap: boolean) => {
     targetRef.current = nextPlaying;
@@ -92,6 +98,10 @@ export function PlayPauseMorphButton({
   };
 
   useEffect(() => {
+    if (reconcileTimerRef.current !== null) {
+      window.clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
     if (isPlaying !== targetRef.current) {
       runMorph(isPlaying, false);
     }
@@ -102,12 +112,23 @@ export function PlayPauseMorphButton({
     return () => {
       driverRef.current?.stop();
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      if (reconcileTimerRef.current !== null) window.clearTimeout(reconcileTimerRef.current);
     };
   }, []);
 
   const handleClick = () => {
     if (!isResolving) {
       runMorph(!targetRef.current, true);
+      if (reconcileTimerRef.current !== null) {
+        window.clearTimeout(reconcileTimerRef.current);
+      }
+      // If command fails or stays paused/failed, reconcile back to true playback state
+      reconcileTimerRef.current = window.setTimeout(() => {
+        reconcileTimerRef.current = null;
+        if (targetRef.current !== isPlayingRef.current) {
+          runMorph(isPlayingRef.current, false);
+        }
+      }, 650);
     }
     onClick();
   };

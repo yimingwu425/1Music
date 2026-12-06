@@ -1,4 +1,4 @@
-use crate::models::{now_millis, Quality, ResolverConfig, ResolverTestResult, Track};
+use crate::models::{now_millis, Platform, Quality, ResolverConfig, ResolverTestResult, Track};
 use crate::resolvers::protocol::{
     build_resolver_url, parse_audio_url_from_body, redact_credentials, validate_audio_url,
     RESOLVER_RESPONSE_PREVIEW_CHARS,
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const POSITIVE_CACHE_TTL_MS: i64 = 120_000;
@@ -24,17 +24,46 @@ struct CacheEntry {
     expires_at: i64,
 }
 
+type InFlightTx = watch::Sender<Option<Option<String>>>;
+type InFlightMap = Arc<Mutex<HashMap<String, InFlightTx>>>;
+
+/// RAII guard ensuring an in-flight singleflight slot is ALWAYS removed and waiters
+/// are ALWAYS woken even if the leader future is dropped/cancelled mid-request.
+struct InFlightGuard {
+    map: InFlightMap,
+    key: String,
+    tx: Option<InFlightTx>,
+}
+
+impl InFlightGuard {
+    fn complete(mut self, value: Option<String>) {
+        self.map.lock_or_recover().remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(value));
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.map.lock_or_recover().remove(&self.key);
+            let _ = tx.send(Some(None));
+        }
+    }
+}
+
 /// Bounded, cookie-free HTTP client for third-party resolvers (Meting / CHKSZ / UNM).
 /// Implements MeloX's exact resource boundaries:
 /// - 3s connect / 5s read / 8s total timeout, no retries, no shared cookies
-/// - In-flight concurrent request coalescing (singleflight)
+/// - Cancel-safe, race-free in-flight concurrent request coalescing (singleflight)
 /// - 2-minute positive cache / 30-second negative cache / 60-second failure cooldown
 /// - 64 KiB body cap + immediate header-only pass-through for direct audio streams
 pub struct ResolverApiClient {
     http: Client,
     cache: Mutex<HashMap<String, CacheEntry>>,
     cooldowns: Mutex<HashMap<String, i64>>,
-    in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    in_flight: InFlightMap,
 }
 
 impl Default for ResolverApiClient {
@@ -51,12 +80,12 @@ impl ResolverApiClient {
             .timeout(Duration::from_secs(8))
             .pool_max_idle_per_host(4)
             .build()
-            .expect("build resolver http client");
+            .unwrap_or_else(|_| Client::new());
         Self {
             http,
             cache: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -88,11 +117,16 @@ impl ResolverApiClient {
         }
         let url = build_resolver_url(cfg, track, quality)?;
         let identity = Self::config_identity(cfg);
+        let track_key = if track.source == Platform::Kg {
+            track.hash.as_deref().unwrap_or(&track.songmid)
+        } else {
+            &track.songmid
+        };
         let cache_key = format!(
             "{}:{}:{}:{}",
             identity,
             track.source.as_str(),
-            track.songmid,
+            track_key,
             quality.as_str()
         );
 
@@ -105,23 +139,42 @@ impl ResolverApiClient {
             return None;
         }
 
-        // Coalesce identical concurrent requests
-        let wait_notify = {
+        // Coalesce identical concurrent requests using watch channel (no lost wakeups)
+        enum FlightRole {
+            Leader(InFlightGuard),
+            Follower(watch::Receiver<Option<Option<String>>>),
+        }
+        let role = {
             let mut map = self.in_flight.lock_or_recover();
-            if let Some(existing) = map.get(&cache_key) {
-                Some(existing.clone())
+            if let Some(existing_tx) = map.get(&cache_key) {
+                FlightRole::Follower(existing_tx.subscribe())
             } else {
-                map.insert(cache_key.clone(), Arc::new(Notify::new()));
-                None
+                let (tx, _rx) = watch::channel(None);
+                map.insert(cache_key.clone(), tx.clone());
+                FlightRole::Leader(InFlightGuard {
+                    map: self.in_flight.clone(),
+                    key: cache_key.clone(),
+                    tx: Some(tx),
+                })
             }
         };
 
-        if let Some(notify) = wait_notify {
-            let _ = tokio::time::timeout(Duration::from_secs(9), notify.notified()).await;
-            return self.check_cache(&cache_key, now_millis()).flatten();
-        }
+        let guard = match role {
+            FlightRole::Follower(mut rx) => {
+                let waited =
+                    tokio::time::timeout(Duration::from_secs(9), rx.wait_for(Option::is_some))
+                        .await;
+                if let Ok(Ok(val)) = waited {
+                    if let Some(res) = val.clone() {
+                        return res;
+                    }
+                }
+                return self.check_cache(&cache_key, now_millis()).flatten();
+            }
+            FlightRole::Leader(g) => g,
+        };
 
-        // We own the singleflight execution
+        // We own the singleflight execution; Drop guard cleans up on cancellation
         let result = self.fetch_and_classify(cfg, &identity, url).await;
         let ttl = if result.is_some() {
             POSITIVE_CACHE_TTL_MS
@@ -148,9 +201,7 @@ impl ResolverApiClient {
             );
         }
 
-        if let Some(notify) = self.in_flight.lock_or_recover().remove(&cache_key) {
-            notify.notify_waiters();
-        }
+        guard.complete(result.clone());
         result
     }
 
@@ -188,7 +239,12 @@ impl ResolverApiClient {
                 let redacted = redact_credentials(&err.to_string(), cfg);
                 return ResolverTestResult {
                     ok: false,
-                    request_error: Some(redacted.chars().take(RESOLVER_RESPONSE_PREVIEW_CHARS).collect()),
+                    request_error: Some(
+                        redacted
+                            .chars()
+                            .take(RESOLVER_RESPONSE_PREVIEW_CHARS)
+                            .collect(),
+                    ),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     ..Default::default()
                 };
@@ -197,6 +253,18 @@ impl ResolverApiClient {
 
         let mut res = read_bounded_response(resp).await;
         res.elapsed_ms = started.elapsed().as_millis() as u64;
+        if let Some(err_str) = res.request_error.take() {
+            let redacted = redact_credentials(&err_str, cfg);
+            res.request_error = Some(
+                redacted
+                    .chars()
+                    .take(RESOLVER_RESPONSE_PREVIEW_CHARS)
+                    .collect(),
+            );
+        }
+        if let Some(u) = res.url.take() {
+            res.url = Some(redact_credentials(&u, cfg));
+        }
         if let Some(body) = res.response_body.take() {
             let redacted = redact_credentials(&body, cfg);
             let char_count = redacted.chars().count();
@@ -289,7 +357,13 @@ async fn read_bounded_response(resp: reqwest::Response) -> ResolverTestResult {
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .map(|s| {
+            s.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
         .unwrap_or_default();
 
     let mut out = ResolverTestResult {

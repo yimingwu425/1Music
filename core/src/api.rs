@@ -180,14 +180,20 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         .route("/api/sources", get(get_sources))
         .route("/api/sources/sync", post(sync_sources))
         .route("/api/sources/probe", post(probe_sources))
-        .route("/api/sources/import", post(import_lx_script))
+        .route(
+            "/api/sources/import",
+            post(import_lx_script).layer(axum::extract::DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
         .route("/api/sources/{id}/toggle", post(toggle_lx_script))
         .route("/api/sources/{id}", delete(delete_lx_script))
         .route("/api/resolvers", get(list_resolvers))
         .route("/api/resolvers/{kind}", put(update_resolver))
         .route("/api/resolvers/test", post(test_resolver))
         .route("/api/plugins", get(list_plugins))
-        .route("/api/plugins/install", post(install_plugin))
+        .route(
+            "/api/plugins/install",
+            post(install_plugin).layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
         .route("/api/plugins/{id}/toggle", post(toggle_plugin))
         .route("/api/plugins/{id}", delete(uninstall_plugin))
         .route("/api/plugins/{id}/credential", put(set_plugin_credential))
@@ -458,7 +464,11 @@ async fn import_lx_script(
     State(st): State<AppState>,
     Json(req): Json<ImportLxScriptRequest>,
 ) -> impl IntoResponse {
-    match st.sources.import_custom_script(&req.filename, req.script).await {
+    match st
+        .sources
+        .import_custom_script(&req.filename, req.script)
+        .await
+    {
         Ok(summary) => (
             StatusCode::OK,
             Json(json!({
@@ -469,11 +479,7 @@ async fn import_lx_script(
             })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err })),
-        )
-            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
     }
 }
 
@@ -501,10 +507,7 @@ async fn toggle_lx_script(
     }
 }
 
-async fn delete_lx_script(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
+async fn delete_lx_script(State(st): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match st.sources.delete_script(&id).await {
         Ok(true) => (
             StatusCode::OK,
@@ -534,7 +537,10 @@ async fn update_resolver(
     Json(mut cfg): Json<ResolverConfig>,
 ) -> impl IntoResponse {
     let Some(kind) = ResolverKind::parse(&kind_str) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "unknown resolver kind" })))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unknown resolver kind" })),
+        )
             .into_response();
     };
     cfg.kind = kind;
@@ -612,10 +618,7 @@ async fn toggle_plugin(
     }
 }
 
-async fn uninstall_plugin(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
+async fn uninstall_plugin(State(st): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     match st.plugins.uninstall(&id) {
         Ok(true) => (
             StatusCode::OK,
@@ -637,9 +640,14 @@ async fn set_plugin_credential(
     Json(req): Json<PluginCredentialRequest>,
 ) -> impl IntoResponse {
     match st.plugins.set_credential(&id, req.token.as_deref()) {
-        Ok(()) => (
+        Ok(true) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "plugins": st.plugins.list_summaries() })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "plugin not found" })),
         )
             .into_response(),
         Err(err) => (
@@ -650,10 +658,7 @@ async fn set_plugin_credential(
     }
 }
 
-async fn plugin_diagnostics(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-) -> Json<Value> {
+async fn plugin_diagnostics(State(st): State<AppState>, Path(id): Path<String>) -> Json<Value> {
     Json(json!({ "lines": st.plugins.diagnostics(&id) }))
 }
 
@@ -673,10 +678,7 @@ async fn scan_local_tracks(State(st): State<AppState>) -> Json<Value> {
     Json(json!({ "tracks": tracks }))
 }
 
-async fn get_local_cover(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
+async fn get_local_cover(State(st): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     let local = st.local_library.clone();
     let found = tokio::task::spawn_blocking(move || local.read_cover(&id))
         .await
@@ -684,10 +686,19 @@ async fn get_local_cover(
         .flatten();
     match found {
         Some((bytes, mime)) => {
+            let safe_mime = match mime.trim().to_ascii_lowercase().as_str() {
+                "image/jpeg" | "image/jpg" => "image/jpeg",
+                "image/png" => "image/png",
+                "image/webp" => "image/webp",
+                "image/gif" => "image/gif",
+                _ => "application/octet-stream",
+            };
             let mut headers = axum::http::HeaderMap::new();
-            if let Ok(hv) = HeaderValue::from_str(&mime) {
-                headers.insert(header::CONTENT_TYPE, hv);
-            }
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(safe_mime));
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
             headers.insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=3600"),

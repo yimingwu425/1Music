@@ -5,15 +5,19 @@ use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+#[cfg(not(test))]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(not(test))]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(not(test))]
 use tokio::process::Command;
 
 const WORKER_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 const WORKER_STACK_LIMIT: usize = 256 * 1024;
 const WORKER_TIMEOUT_SECS: u64 = 8;
+#[cfg(not(test))]
 const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -331,6 +335,8 @@ pub(crate) fn execute_js_with_stdio<R: BufRead, W: Write>(
     }
 }
 
+const MAX_TOTAL_HOST_CALLS: usize = 64;
+
 /// Parent-side invocation driver: spawns isolated `1music-core --plugin-worker` subprocess,
 /// proxies authorized host operations (`http`, `storage.*`), and enforces a strict 8-second
 /// watchdog kill so synchronous JS loops cannot affect the host process.
@@ -342,20 +348,33 @@ pub async fn invoke_plugin_isolated(
     storage: Arc<Storage>,
     credential_token: Option<String>,
 ) -> Result<WorkerExecutionResult, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("resolve current exe: {e}"))?;
-    let is_core_bin = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.starts_with("1music-core"))
-        .unwrap_or(false);
-
-    let broker = Arc::new(PluginHttpBroker::new(manifest.clone(), credential_token.clone()));
-    let account_val = credential_token.as_ref().map(|_| {
-        json!({
-            "id": "default",
-            "displayName": manifest.name,
+    let is_validate = method == "__validate";
+    let broker_manifest = if is_validate {
+        let mut m = manifest.clone();
+        m.network_domains.clear();
+        m.authentication = None;
+        m
+    } else {
+        manifest.clone()
+    };
+    let broker = Arc::new(PluginHttpBroker::new(
+        broker_manifest,
+        if is_validate {
+            None
+        } else {
+            credential_token.clone()
+        },
+    ));
+    let account_val = if is_validate {
+        None
+    } else {
+        credential_token.as_ref().map(|_| {
+            json!({
+                "id": "default",
+                "displayName": manifest.name,
+            })
         })
-    });
+    };
     let input = WorkerInvokeInput {
         script: script.to_string(),
         method: method.to_string(),
@@ -363,113 +382,144 @@ pub async fn invoke_plugin_isolated(
         account: account_val,
     };
 
-    // During unit tests when `current_exe` is the cargo test runner binary, fall back to
-    // executing the exact same stdio worker protocol over in-memory channels on a blocking thread.
-    if !is_core_bin {
-        return invoke_in_memory_for_tests(input, manifest.id.clone(), broker, storage).await;
+    #[cfg(test)]
+    {
+        invoke_in_memory_for_tests(input, manifest.id.clone(), is_validate, broker, storage).await
     }
 
-    let mut child = Command::new(&exe)
-        .arg("--plugin-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("spawn plugin worker: {e}"))?;
+    #[cfg(not(test))]
+    {
+        let exe = std::env::current_exe().map_err(|e| format!("resolve current exe: {e}"))?;
+        let mut child = Command::new(&exe)
+            .arg("--plugin-worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("spawn plugin worker: {e}"))?;
 
-    let mut child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "plugin worker missing stdin".to_string())?;
-    let child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "plugin worker missing stdout".to_string())?;
+        let mut child_stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "plugin worker missing stdin".to_string())?;
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "plugin worker missing stdout".to_string())?;
 
-    let input_line = serde_json::to_string(&input).map_err(|e| e.to_string())? + "\n";
+        let input_line = serde_json::to_string(&input).map_err(|e| e.to_string())? + "\n";
 
-    let work_fut = async {
-        child_stdin
-            .write_all(input_line.as_bytes())
-            .await
-            .map_err(|e| format!("write worker input: {e}"))?;
-        child_stdin
-            .flush()
-            .await
-            .map_err(|e| format!("flush worker input: {e}"))?;
+        let work_fut = async {
+            use tokio::io::AsyncReadExt;
 
-        let mut reader = BufReader::new(child_stdout);
-        let mut logs = Vec::new();
-        let mut line = String::new();
-
-        loop {
-            line.clear();
-            let n = reader
-                .read_line(&mut line)
+            child_stdin
+                .write_all(input_line.as_bytes())
                 .await
-                .map_err(|e| format!("read worker output: {e}"))?;
-            if n == 0 {
-                return Err("PLUGIN_WORKER_EXITED".into());
-            }
-            if line.len() > MAX_IPC_LINE_BYTES {
-                return Err("INVALID_PLUGIN_RESULT".into());
-            }
-            let msg: WorkerOutMsg =
-                serde_json::from_str(line.trim()).map_err(|_| "INVALID_PLUGIN_IPC".to_string())?;
-            match msg {
-                WorkerOutMsg::Log { level, message } => {
-                    if logs.len() < 32 {
-                        logs.push(PluginLogEntry { level, message });
-                    }
-                }
-                WorkerOutMsg::HostCall { id, payload } => {
-                    let reply = dispatch_host_call(&manifest.id, &broker, &storage, id, &payload).await;
-                    let reply_line =
-                        serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()) + "\n";
-                    child_stdin
-                        .write_all(reply_line.as_bytes())
-                        .await
-                        .map_err(|e| format!("write host reply: {e}"))?;
-                    child_stdin
-                        .flush()
-                        .await
-                        .map_err(|e| format!("flush host reply: {e}"))?;
-                }
-                WorkerOutMsg::Result { ok, value } => {
-                    if ok {
-                        return Ok(WorkerExecutionResult { value, logs });
-                    } else {
-                        let code = value
-                            .get("code")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("PLUGIN_ERROR");
-                        return Err(code.to_string());
-                    }
-                }
-            }
-        }
-    };
+                .map_err(|e| format!("write worker input: {e}"))?;
+            child_stdin
+                .flush()
+                .await
+                .map_err(|e| format!("flush worker input: {e}"))?;
 
-    match tokio::time::timeout(Duration::from_secs(WORKER_TIMEOUT_SECS), work_fut).await {
-        Ok(res) => {
-            let _ = child.kill().await;
-            res
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            Err("PLUGIN_TIMEOUT".into())
+            let mut reader = BufReader::new(child_stdout);
+            let mut logs = Vec::new();
+            let mut host_calls = 0usize;
+            let mut line = String::new();
+
+            loop {
+                line.clear();
+                let n = (&mut reader)
+                    .take((MAX_IPC_LINE_BYTES + 1) as u64)
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| format!("read worker output: {e}"))?;
+                if n == 0 {
+                    return Err("PLUGIN_WORKER_EXITED".into());
+                }
+                if line.len() > MAX_IPC_LINE_BYTES || !line.ends_with('\n') {
+                    return Err("INVALID_PLUGIN_RESULT".into());
+                }
+                let msg: WorkerOutMsg = serde_json::from_str(line.trim())
+                    .map_err(|_| "INVALID_PLUGIN_IPC".to_string())?;
+                match msg {
+                    WorkerOutMsg::Log { level, message } => {
+                        if logs.len() < 32 {
+                            logs.push(PluginLogEntry { level, message });
+                        }
+                    }
+                    WorkerOutMsg::HostCall { id, payload } => {
+                        host_calls += 1;
+                        let reply = if host_calls > MAX_TOTAL_HOST_CALLS {
+                            HostCallReply {
+                                id,
+                                ok: false,
+                                value: Value::String("HOST_CALL_LIMIT_EXCEEDED".into()),
+                            }
+                        } else {
+                            dispatch_host_call(
+                                &manifest.id,
+                                is_validate,
+                                &broker,
+                                &storage,
+                                id,
+                                &payload,
+                            )
+                            .await
+                        };
+                        let reply_line =
+                            serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()) + "\n";
+                        child_stdin
+                            .write_all(reply_line.as_bytes())
+                            .await
+                            .map_err(|e| format!("write host reply: {e}"))?;
+                        child_stdin
+                            .flush()
+                            .await
+                            .map_err(|e| format!("flush host reply: {e}"))?;
+                    }
+                    WorkerOutMsg::Result { ok, value } => {
+                        if ok {
+                            return Ok(WorkerExecutionResult { value, logs });
+                        } else {
+                            let code = value
+                                .get("code")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("PLUGIN_ERROR");
+                            return Err(code.to_string());
+                        }
+                    }
+                }
+            }
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(WORKER_TIMEOUT_SECS), work_fut).await;
+        // Always terminate and reap child safely across Linux/macOS/Windows
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+
+        match result {
+            Ok(res) => res,
+            Err(_) => Err("PLUGIN_TIMEOUT".into()),
         }
     }
 }
 
 async fn dispatch_host_call(
     plugin_id: &str,
+    is_validate: bool,
     broker: &PluginHttpBroker,
     storage: &Storage,
     id: u64,
     payload: &Value,
 ) -> HostCallReply {
+    if is_validate {
+        return HostCallReply {
+            id,
+            ok: false,
+            value: Value::String("PERMISSION_DENIED".into()),
+        };
+    }
     let op = payload
         .get("operation")
         .and_then(|v| v.as_str())
@@ -517,9 +567,11 @@ async fn dispatch_host_call(
     }
 }
 
+#[cfg(test)]
 async fn invoke_in_memory_for_tests(
     input: WorkerInvokeInput,
     plugin_id: String,
+    is_validate: bool,
     broker: Arc<PluginHttpBroker>,
     storage: Arc<Storage>,
 ) -> Result<WorkerExecutionResult, String> {
@@ -569,6 +621,7 @@ async fn invoke_in_memory_for_tests(
             });
 
             let mut logs = Vec::new();
+            let mut host_calls = 0usize;
             let mut outcome: Result<Value, String> = Err("PLUGIN_WORKER_EXITED".into());
             while let Ok(line) = rx_out.recv() {
                 if let Ok(msg) = serde_json::from_str::<WorkerOutMsg>(line.trim()) {
@@ -577,12 +630,26 @@ async fn invoke_in_memory_for_tests(
                             logs.push(PluginLogEntry { level, message });
                         }
                         WorkerOutMsg::HostCall { id, payload } => {
-                            let reply = handle.block_on(dispatch_host_call(
-                                &plugin_id, &broker, &storage, id, &payload,
-                            ));
-                            let reply_line =
-                                serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into())
-                                    + "\n";
+                            host_calls += 1;
+                            let reply = if host_calls > MAX_TOTAL_HOST_CALLS {
+                                HostCallReply {
+                                    id,
+                                    ok: false,
+                                    value: Value::String("HOST_CALL_LIMIT_EXCEEDED".into()),
+                                }
+                            } else {
+                                handle.block_on(dispatch_host_call(
+                                    &plugin_id,
+                                    is_validate,
+                                    &broker,
+                                    &storage,
+                                    id,
+                                    &payload,
+                                ))
+                            };
+                            let reply_line = serde_json::to_string(&reply)
+                                .unwrap_or_else(|_| "{}".into())
+                                + "\n";
                             let _ = tx_in.send(reply_line);
                         }
                         WorkerOutMsg::Result { ok, value } => {

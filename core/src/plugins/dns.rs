@@ -11,6 +11,9 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public_v4(mapped);
             }
+            if let Some(compat) = v6.to_ipv4() {
+                return is_public_v4(compat);
+            }
             is_public_v6(v6)
         }
     }
@@ -40,6 +43,10 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
     if a == 192 && b == 0 && c == 0 {
         return false;
     }
+    // 192.88.99.0/24 (6to4 relay anycast, deprecated)
+    if a == 192 && b == 88 && c == 99 {
+        return false;
+    }
     // 198.18.0.0/15 (Benchmarking)
     if a == 198 && (b == 18 || b == 19) {
         return false;
@@ -55,7 +62,9 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
+    let seg1 = segs[1];
     // Unique local fc00::/7
     if (seg0 & 0xfe00) == 0xfc00 {
         return false;
@@ -64,8 +73,28 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     if (seg0 & 0xffc0) == 0xfe80 {
         return false;
     }
-    // Documentation 2001:db8::/32
-    if seg0 == 0x2001 && ip.segments()[1] == 0x0db8 {
+    // Deprecated site-local fec0::/10
+    if (seg0 & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // Discard-only 0100::/64
+    if seg0 == 0x0100 && seg1 == 0 && segs[2] == 0 && segs[3] == 0 {
+        return false;
+    }
+    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if seg0 == 0x0064 && seg1 == 0xff9b {
+        return false;
+    }
+    // SIIT IPv4-translated ::ffff:0:0:0/96
+    if seg0 == 0 && seg1 == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff && segs[5] == 0 {
+        return false;
+    }
+    // 6to4 2002::/16 (embeds arbitrary IPv4)
+    if seg0 == 0x2002 {
+        return false;
+    }
+    // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
+    if seg0 == 0x2001 && (seg1 == 0x0000 || seg1 == 0x0002 || seg1 == 0x0db8) {
         return false;
     }
     true
@@ -74,6 +103,32 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 pub fn domain_allowed(host: &str, allowed_domains: &[String]) -> bool {
     let lower = host.trim().to_ascii_lowercase();
     allowed_domains.iter().any(|d| d == &lower)
+}
+
+/// Resolve hostname and validate that EVERY returned address is a public IP,
+/// without domain-list filtering (for general outbound URLs like streams/LX scripts).
+pub async fn resolve_public_addrs_any_domain(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, String> {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.is_empty() {
+        return Err("PERMISSION_DENIED".into());
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err("PERMISSION_DENIED".into());
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
+        .await
+        .map_err(|_| "NETWORK_REQUEST_FAILED".to_string())?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+        return Err("PERMISSION_DENIED".into());
+    }
+    Ok(addrs)
 }
 
 /// Resolve hostname and validate that EVERY returned address is a public IP.
@@ -86,14 +141,7 @@ pub async fn resolve_public_addrs(
     if !domain_allowed(host, allowed_domains) {
         return Err("PERMISSION_DENIED".into());
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| "NETWORK_REQUEST_FAILED".to_string())?
-        .collect();
-    if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
-        return Err("PERMISSION_DENIED".into());
-    }
-    Ok(addrs)
+    resolve_public_addrs_any_domain(host, port).await
 }
 
 #[cfg(test)]
@@ -108,9 +156,15 @@ mod tests {
         assert!(!is_public_ip("192.168.1.1".parse().unwrap()));
         assert!(!is_public_ip("169.254.169.254".parse().unwrap()));
         assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("192.88.99.1".parse().unwrap()));
         assert!(!is_public_ip("::1".parse().unwrap()));
+        assert!(!is_public_ip("::127.0.0.1".parse().unwrap()));
         assert!(!is_public_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_ip("fec0::1".parse().unwrap()));
         assert!(!is_public_ip("fd00::1".parse().unwrap()));
+        assert!(!is_public_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(!is_public_ip("2001:0::1".parse().unwrap()));
         assert!(!is_public_ip("::ffff:127.0.0.1".parse().unwrap()));
         assert!(!is_public_ip("::ffff:10.0.0.1".parse().unwrap()));
 

@@ -5,6 +5,18 @@
 /// error capture so QuickJS rejections surface their real JS error message.
 pub(super) const LX_SHIM_JS: &str = r#"
 (function () {
+  const __lx_http_native = globalThis.__lx_http_native;
+  const __lx_sleep_native = globalThis.__lx_sleep_native;
+  const __lx_md5 = globalThis.__lx_md5;
+  const __lx_aes_encrypt = globalThis.__lx_aes_encrypt;
+  const __lx_rsa_encrypt = globalThis.__lx_rsa_encrypt;
+  const __lx_random_bytes = globalThis.__lx_random_bytes;
+  const __lx_zlib_inflate = globalThis.__lx_zlib_inflate;
+  const __lx_zlib_deflate = globalThis.__lx_zlib_deflate;
+  const __lx_buf_from = globalThis.__lx_buf_from;
+  const __lx_buf_to_string = globalThis.__lx_buf_to_string;
+  const __lx_b64_encode_latin1 = globalThis.__lx_b64_encode_latin1;
+  const __lx_b64_decode_latin1 = globalThis.__lx_b64_decode_latin1;
   const handlers = Object.create(null);
   let initPayload = null;
 
@@ -370,11 +382,17 @@ pub(super) const LX_SHIM_JS: &str = r#"
     }
   };
 
-  // MeloX-style sandbox lockdown: block dynamic code execution and mask native bridge sources.
+  // MeloX-style sandbox lockdown: block dynamic code execution, hide native bridges, freeze lx/console.
   try {
-    globalThis.eval = function () {
+    const blockedEval = function () {
       throw new Error('eval is not available in 1Music LX sandbox');
     };
+    Object.defineProperty(globalThis, 'eval', {
+      value: blockedEval,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
     const blockedFunctionCtor = new Proxy(Function.prototype.constructor, {
       apply() {
         throw new Error('Dynamic code execution is not allowed');
@@ -383,13 +401,28 @@ pub(super) const LX_SHIM_JS: &str = r#"
         throw new Error('Dynamic code execution is not allowed');
       },
     });
-    Object.defineProperty(Function.prototype, 'constructor', {
+    const fnProtos = [
+      Function.prototype,
+      Object.getPrototypeOf(async function () {}),
+      Object.getPrototypeOf(function* () {}),
+      Object.getPrototypeOf(async function* () {}),
+    ];
+    for (const proto of fnProtos) {
+      if (proto) {
+        Object.defineProperty(proto, 'constructor', {
+          value: blockedFunctionCtor,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      }
+    }
+    Object.defineProperty(globalThis, 'Function', {
       value: blockedFunctionCtor,
       writable: false,
       configurable: false,
       enumerable: false,
     });
-    globalThis.Function = blockedFunctionCtor;
     const origToString = Function.prototype.toString;
     Function.prototype.toString = function () {
       try {
@@ -402,6 +435,11 @@ pub(super) const LX_SHIM_JS: &str = r#"
         return 'function () { [native code] }';
       }
     };
+    Object.freeze(lx.utils.crypto);
+    Object.freeze(lx.utils.buffer);
+    Object.freeze(lx.utils.zlib);
+    Object.freeze(lx.utils);
+    Object.freeze(lx);
     Object.defineProperty(globalThis, 'lx', {
       value: lx,
       writable: false,
@@ -409,6 +447,24 @@ pub(super) const LX_SHIM_JS: &str = r#"
       enumerable: true,
     });
     Object.freeze(globalThis.console);
+    for (const key of [
+      '__lx_http_native',
+      '__lx_sleep_native',
+      '__lx_md5',
+      '__lx_aes_encrypt',
+      '__lx_rsa_encrypt',
+      '__lx_random_bytes',
+      '__lx_zlib_inflate',
+      '__lx_zlib_deflate',
+      '__lx_buf_from',
+      '__lx_buf_to_string',
+      '__lx_b64_encode_latin1',
+      '__lx_b64_decode_latin1',
+    ]) {
+      try {
+        delete globalThis[key];
+      } catch (_) {}
+    }
   } catch (_) {}
 })();
 "#;

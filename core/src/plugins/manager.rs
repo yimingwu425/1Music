@@ -78,7 +78,10 @@ impl PluginManager {
         let mut out: Vec<PluginSummary> = map
             .values()
             .map(|p| {
-                let has_cred = self.storage.get_plugin_credential(&p.package.manifest.id).is_some();
+                let has_cred = self
+                    .storage
+                    .get_plugin_credential(&p.package.manifest.id)
+                    .is_some();
                 PluginSummary {
                     id: p.package.manifest.id.clone(),
                     name: p.package.manifest.name.clone(),
@@ -168,9 +171,20 @@ impl PluginManager {
             return Err("Plugin exports no callable methods on globalThis.meloxPlugin".into());
         }
 
+        let id = pkg.manifest.id.clone();
+        let should_clear_credential = {
+            let map = self.plugins.read_or_recover();
+            map.get(&id)
+                .map(|existing| existing.package.archive_sha256 != pkg.archive_sha256)
+                .unwrap_or(false)
+        };
+        if should_clear_credential {
+            let _ = self.storage.delete_plugin_credential(&id);
+        }
+
         let now = now_millis();
         let stored = StoredPluginRecord {
-            id: pkg.manifest.id.clone(),
+            id: id.clone(),
             manifest_json: pkg.manifest_json.clone(),
             archive_bytes,
             archive_sha256: pkg.archive_sha256.clone(),
@@ -181,7 +195,6 @@ impl PluginManager {
             .upsert_plugin_record(&stored)
             .map_err(|e| e.to_string())?;
 
-        let id = pkg.manifest.id.clone();
         {
             let mut map = self.plugins.write_or_recover();
             let mut logs = VecDeque::with_capacity(64);
@@ -238,7 +251,10 @@ impl PluginManager {
         Ok(ok)
     }
 
-    pub fn set_credential(&self, plugin_id: &str, token: Option<&str>) -> Result<(), String> {
+    pub fn set_credential(&self, plugin_id: &str, token: Option<&str>) -> Result<bool, String> {
+        if !self.plugins.read_or_recover().contains_key(plugin_id) {
+            return Ok(false);
+        }
         match token.map(str::trim).filter(|s| !s.is_empty()) {
             Some(tok) => {
                 let secret = json!({ "token": tok }).to_string();
@@ -253,14 +269,21 @@ impl PluginManager {
             }
         }
         let _ = self.events.send(ServerEvent::PluginsUpdated);
-        Ok(())
+        Ok(true)
     }
 
     fn enabled_with_capability(&self, capability: &str) -> Vec<PluginPackage> {
         let map = self.plugins.read_or_recover();
         let mut pkgs: Vec<PluginPackage> = map
             .values()
-            .filter(|p| p.enabled && p.package.manifest.capabilities.iter().any(|c| c == capability))
+            .filter(|p| {
+                p.enabled
+                    && p.package
+                        .manifest
+                        .capabilities
+                        .iter()
+                        .any(|c| c == capability)
+            })
             .map(|p| p.package.clone())
             .collect();
         pkgs.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
@@ -270,7 +293,14 @@ impl PluginManager {
     fn get_enabled_package(&self, plugin_id: &str, capability: &str) -> Option<PluginPackage> {
         let map = self.plugins.read_or_recover();
         map.get(plugin_id)
-            .filter(|p| p.enabled && p.package.manifest.capabilities.iter().any(|c| c == capability))
+            .filter(|p| {
+                p.enabled
+                    && p.package
+                        .manifest
+                        .capabilities
+                        .iter()
+                        .any(|c| c == capability)
+            })
             .map(|p| p.package.clone())
     }
 
@@ -328,7 +358,11 @@ impl PluginManager {
         let mut all = Vec::new();
         for pkg in pkgs {
             if let Ok(val) = self
-                .call_plugin(&pkg, "search", json!([query, page.max(1), page_size.clamp(1, 50)]))
+                .call_plugin(
+                    &pkg,
+                    "search",
+                    json!([query, page.max(1), page_size.clamp(1, 50)]),
+                )
                 .await
             {
                 all.extend(parse_plugin_tracks(&pkg.manifest, &val));
@@ -348,7 +382,9 @@ impl PluginManager {
             .ok_or_else(|| "Track missing plugin_id".to_string())?;
         let pkg = self
             .get_enabled_package(plugin_id, "playback")
-            .ok_or_else(|| format!("Plugin {plugin_id} is not enabled or lacks playback capability"))?;
+            .ok_or_else(|| {
+                format!("Plugin {plugin_id} is not enabled or lacks playback capability")
+            })?;
         let quality_str = to_plugin_quality(quality);
         let track_arg = json!({
             "id": track.songmid,
@@ -464,6 +500,7 @@ impl PluginManager {
             .get("artworkUrl")
             .or_else(|| summary_val.get("coverUrl"))
             .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
             .map(String::from);
         let tracks_val = val.get("tracks").unwrap_or(&val);
         let tracks = parse_plugin_tracks(&pkg.manifest, tracks_val);
@@ -553,7 +590,11 @@ fn parse_plugin_tracks(manifest: &PluginManifest, val: &Value) -> Vec<Track> {
         .unwrap_or_default();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(raw_id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        let Some(raw_id) = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let title = item
@@ -579,7 +620,11 @@ fn parse_plugin_tracks(manifest: &PluginManifest, val: &Value) -> Vec<Track> {
                     .collect::<Vec<_>>()
                     .join("、")
             })
-            .or_else(|| item.get("artist").and_then(|v| v.as_str()).map(String::from))
+            .or_else(|| {
+                item.get("artist")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
             .unwrap_or_default();
         let album_name = item
             .get("album")
@@ -654,6 +699,7 @@ fn parse_plugin_collections(
                 .get("artworkUrl")
                 .or_else(|| item.get("coverUrl"))
                 .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                 .map(String::from);
             let track_count = item
                 .get("trackCount")
@@ -682,7 +728,11 @@ fn parse_plugin_lyrics(val: &Value) -> LyricBundle {
     let mut trans_lrc = String::new();
     for line in lines {
         let time_ms = line.get("timeMs").and_then(|v| v.as_u64()).unwrap_or(0);
-        let text = line.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let text = line
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
         if text.is_empty() {
             continue;
         }
@@ -691,7 +741,11 @@ fn parse_plugin_lyrics(val: &Value) -> LyricBundle {
         let cs = (time_ms % 1000) / 10;
         let tag = format!("[{min:02}:{sec:02}.{cs:02}]");
         main_lrc.push_str(&format!("{tag}{text}\n"));
-        if let Some(tr) = line.get("translation").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(tr) = line
+            .get("translation")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             trans_lrc.push_str(&format!("{tag}{tr}\n"));
         }
     }
@@ -711,7 +765,9 @@ mod tests {
     #[tokio::test]
     async fn installs_and_invokes_melox_plugin_search_and_playback() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::open(&dir.path().join("db.sqlite"), dir.path().to_path_buf()).unwrap());
+        let storage = Arc::new(
+            Storage::open(&dir.path().join("db.sqlite"), dir.path().to_path_buf()).unwrap(),
+        );
         let (tx, _) = broadcast::channel(16);
         let mgr = PluginManager::new(storage, tx);
 
@@ -755,12 +811,18 @@ mod tests {
         assert_eq!(tracks[0].name, "Test hello");
         assert_eq!(tracks[0].source, Platform::Plugin);
 
-        let resolved = mgr.resolve_playback(&tracks[0], Quality::Flac).await.unwrap();
+        let resolved = mgr
+            .resolve_playback(&tracks[0], Quality::Flac)
+            .await
+            .unwrap();
         assert_eq!(resolved.url, "https://cdn.example.com/tone-1.flac");
         assert_eq!(resolved.quality, Quality::Flac);
 
         let wy_track = crate::resolvers::protocol::make_test_track("22676167");
-        let fb = mgr.resolve_fallback(&wy_track, Quality::Flac, |_| {}).await.unwrap();
+        let fb = mgr
+            .resolve_fallback(&wy_track, Quality::Flac, |_| {})
+            .await
+            .unwrap();
         assert_eq!(fb.url, "https://cdn.example.com/fallback/22676167.mp3");
         assert_eq!(fb.quality, Quality::Mp3320k);
     }

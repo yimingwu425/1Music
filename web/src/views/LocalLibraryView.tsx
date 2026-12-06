@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { HardDrive, Heart, Music, Play, RefreshCw } from 'lucide-react';
-import { bestQuality, qualityLabel, type Track } from '../api/client';
+import { bestQuality, formatTime, qualityLabel, type Track } from '../api/client';
 import type { TranslationKey } from '../i18n';
 import { LiquidGlassSurface } from '../components/LiquidGlass';
 
@@ -79,10 +79,14 @@ export function LocalLibraryView({
       {visible.length === 0 ? (
         <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
           <HardDrive size={36} strokeWidth={1.4} />
-          <p className="empty-stage-title">{t('local.emptyTitle')}</p>
-          <button type="button" className="btn-primary" onClick={onGoSearch}>
-            {t('local.emptyCta')}
-          </button>
+          <p className="empty-stage-title">
+            {tracks.length === 0 ? t('local.emptyTitle') : t('search.empty')}
+          </p>
+          {tracks.length === 0 && (
+            <button type="button" className="btn-primary" onClick={onGoSearch}>
+              {t('local.emptyCta')}
+            </button>
+          )}
         </LiquidGlassSurface>
       ) : (
         <div className="track-list" role="list">
@@ -106,11 +110,11 @@ export function LocalLibraryView({
                   )}
                 </div>
 
-                <div className="track-main">
-                  <div className="track-title" title={track.name}>
+                <div className="track-title-col">
+                  <div className="track-name" title={track.name}>
                     {track.name}
                   </div>
-                  <div className="track-sub" title={track.singer}>
+                  <div className="track-singer" title={track.singer}>
                     {track.singer}
                   </div>
                 </div>
@@ -124,7 +128,9 @@ export function LocalLibraryView({
                   {sizeLabel && <span className="size-tag tabular">{sizeLabel}</span>}
                 </div>
 
-                <div className="track-duration tabular">{track.interval}</div>
+                <div className="track-duration tabular">
+                  {track.interval || formatTime(track.durationSecs)}
+                </div>
 
                 <div className="track-actions">
                   <button
@@ -132,6 +138,7 @@ export function LocalLibraryView({
                     className="icon-btn"
                     onClick={() => onPlay(track, visible)}
                     title={t('track.play')}
+                    aria-label={t('track.play')}
                   >
                     <Play size={15} strokeWidth={1.9} fill="currentColor" />
                   </button>
@@ -140,6 +147,7 @@ export function LocalLibraryView({
                     className={`icon-btn${isSaved ? ' active' : ''}`}
                     onClick={() => onToggleSave(track)}
                     title={isSaved ? t('track.unsave') : t('track.save')}
+                    aria-label={isSaved ? t('track.unsave') : t('track.save')}
                   >
                     <Heart size={15} strokeWidth={1.8} fill={isSaved ? 'currentColor' : 'none'} />
                   </button>

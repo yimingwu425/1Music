@@ -43,11 +43,9 @@ export function useOverScroll(enabled: boolean) {
       const pushingBottom = atBottom && e.deltaY > 0;
 
       if (pushingTop || pushingBottom || Math.abs(offset) > 0.5) {
-        driver.stop();
         const next = parabolaScrollEasing(offset, -e.deltaY * 0.42, 50, 2);
         offset = Math.max(-72, Math.min(72, next));
-        content.style.transform =
-          Math.abs(offset) > 0.25 ? `translate3d(0, ${offset.toFixed(2)}px, 0)` : '';
+        driver.snap(offset);
         scheduleReturn();
       }
     };

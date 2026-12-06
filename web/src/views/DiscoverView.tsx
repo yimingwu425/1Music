@@ -18,13 +18,17 @@ function formatPlayCount(count?: number | null): string {
   return String(count);
 }
 
+let cachedDiscoverFeed: DiscoverFeed | null = null;
+
 export function DiscoverView({
   liquidGlassEnabled,
   onOpenCollection,
   t,
 }: DiscoverViewProps) {
-  const [feed, setFeed] = useState<DiscoverFeed | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [feed, setFeed] = useState<DiscoverFeed | null>(() => cachedDiscoverFeed);
+  const [loading, setLoading] = useState(!cachedDiscoverFeed);
+  const [failed, setFailed] = useState(false);
+  const [reloadSeq, setReloadSeq] = useState(0);
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
 
   useEffect(() => {
@@ -32,11 +36,15 @@ export function DiscoverView({
     api
       .streamingDiscover()
       .then((data) => {
-        if (!cancelled) setFeed(data);
+        if (!cancelled) {
+          cachedDiscoverFeed = data;
+          setFeed(data);
+          setFailed(false);
+        }
       })
       .catch(() => {
-        if (!cancelled) {
-          setFeed({ featured: [], playlists: [], rankings: [], pluginCollections: [] });
+        if (!cancelled && !cachedDiscoverFeed) {
+          setFailed(true);
         }
       })
       .finally(() => {
@@ -45,7 +53,7 @@ export function DiscoverView({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadSeq]);
 
   const renderCard = (item: CollectionSummary, scopePrefix: string) => {
     const sharedKey = `${scopePrefix}-${item.source}-${item.id}`;
@@ -99,6 +107,21 @@ export function DiscoverView({
           <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
           <p>{t('discover.loading')}</p>
         </LiquidGlassSurface>
+      ) : failed && !feed ? (
+        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+          <p>{t('discover.empty')}</p>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setLoading(true);
+              setFailed(false);
+              setReloadSeq((n) => n + 1);
+            }}
+          >
+            {t('player.retry')}
+          </button>
+        </LiquidGlassSurface>
       ) : (
         <div className="discover-sections">
           {feed && feed.featured.length > 0 && (
@@ -117,7 +140,15 @@ export function DiscoverView({
                       enabled={liquidGlassEnabled}
                       variant="card"
                       className="featured-hero-card"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => onOpenCollection(item, sharedKey)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onOpenCollection(item, sharedKey);
+                        }
+                      }}
                     >
                       <div className="featured-hero-art-wrap">
                         <div

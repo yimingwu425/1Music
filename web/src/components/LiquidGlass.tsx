@@ -49,7 +49,7 @@ interface LiquidGlassSurfaceProps extends HTMLAttributes<HTMLDivElement> {
  */
 export function LiquidGlassSurface({
   enabled = true,
-  interactive = true,
+  interactive,
   variant = 'pill',
   className = '',
   children,
@@ -57,8 +57,10 @@ export function LiquidGlassSurface({
   onPointerDown,
   onPointerUp,
   onPointerLeave,
+  onPointerCancel,
   ...rest
 }: LiquidGlassSurfaceProps) {
+  const isInteractive = interactive ?? variant !== 'bar';
   const elRef = useRef<HTMLDivElement | null>(null);
 
   const updatePointer = useCallback((e: PointerEvent<HTMLDivElement>) => {
@@ -73,24 +75,24 @@ export function LiquidGlassSurface({
 
   const handlePointerMove = useCallback(
     (e: PointerEvent<HTMLDivElement>) => {
-      if (enabled && interactive) {
+      if (enabled) {
         updatePointer(e);
         elRef.current?.style.setProperty('--lg-hover', '1');
       }
       onPointerMove?.(e);
     },
-    [enabled, interactive, onPointerMove, updatePointer],
+    [enabled, onPointerMove, updatePointer],
   );
 
   const handlePointerDown = useCallback(
     (e: PointerEvent<HTMLDivElement>) => {
-      if (enabled && interactive) {
+      if (enabled && isInteractive) {
         updatePointer(e);
         elRef.current?.style.setProperty('--lg-press', '1');
       }
       onPointerDown?.(e);
     },
-    [enabled, interactive, onPointerDown, updatePointer],
+    [enabled, isInteractive, onPointerDown, updatePointer],
   );
 
   const handlePointerUp = useCallback(
@@ -110,14 +112,24 @@ export function LiquidGlassSurface({
     [onPointerLeave],
   );
 
+  const handlePointerCancel = useCallback(
+    (e: PointerEvent<HTMLDivElement>) => {
+      elRef.current?.style.setProperty('--lg-hover', '0');
+      elRef.current?.style.setProperty('--lg-press', '0');
+      onPointerCancel?.(e);
+    },
+    [onPointerCancel],
+  );
+
   return (
     <div
       ref={elRef}
-      className={`liquid-glass liquid-glass-${variant}${enabled ? ' liquid-glass-on' : ''}${className ? ` ${className}` : ''}`}
+      className={`liquid-glass liquid-glass-${variant}${enabled ? ' liquid-glass-on' : ''}${isInteractive ? ' liquid-glass-interactive' : ''}${className ? ` ${className}` : ''}`}
       onPointerMove={handlePointerMove}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
       onPointerLeave={handlePointerLeave}
+      onPointerCancel={handlePointerCancel}
       {...rest}
     >
       {enabled && <span className="liquid-glass-glow" aria-hidden="true" />}

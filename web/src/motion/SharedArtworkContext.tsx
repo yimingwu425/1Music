@@ -1,5 +1,7 @@
 import {
   useCallback,
+  useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -16,25 +18,56 @@ import { SpringDriver, playerSettleSpring } from './spring';
  * 2. Shadows stay outside the flying artwork layer so light themes never show a dark halo.
  * 3. Serialised transition queue (`busyRef` + queued action) so rapid re-taps never leave
  *    a previous card stranded mid-flight.
+ * 4. Imperative GPU `transform: translate3d(...) scale(...)` updates via DOM ref — zero
+ *    per-frame React state updates or parent tree re-renders.
  */
 
-interface FlyingArtworkState {
+interface ActiveFlight {
   key: string;
   imageUrl: string;
   from: DOMRect;
   to: DOMRect;
   fromRadius: number;
   toRadius: number;
-  progress: number;
 }
 
 export function SharedArtworkProvider({ children }: { children: ReactNode }) {
   const anchorsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const driverRef = useRef<SpringDriver | null>(null);
+  const pendingRafRef = useRef<number | null>(null);
   const busyRef = useRef(false);
   const queuedRef = useRef<(() => void) | null>(null);
-  const [flying, setFlying] = useState<FlyingArtworkState | null>(null);
-  const [hiddenKeys, setHiddenKeys] = useState<Set<string>>(new Set());
+  const activeFlightRef = useRef<ActiveFlight | null>(null);
+  const [flight, setFlight] = useState<ActiveFlight | null>(null);
+  const [hiddenKeys, setHiddenKeys] = useState<Set<string>>(() => new Set());
+
+  const applyFlightFrame = useCallback((p: number) => {
+    const el = overlayRef.current;
+    const f = activeFlightRef.current;
+    if (!el || !f) return;
+    const dx = (f.to.left - f.from.left) * p;
+    const dy = (f.to.top - f.from.top) * p;
+    const sx = (f.from.width + (f.to.width - f.from.width) * p) / Math.max(1, f.from.width);
+    const sy = (f.from.height + (f.to.height - f.from.height) * p) / Math.max(1, f.from.height);
+    const radius = f.fromRadius + (f.toRadius - f.fromRadius) * p;
+    el.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+    el.style.borderRadius = `${(radius / Math.max(0.25, Math.min(sx, sy))).toFixed(2)}px`;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pendingRafRef.current !== null) {
+        cancelAnimationFrame(pendingRafRef.current);
+        pendingRafRef.current = null;
+      }
+      driverRef.current?.stop();
+      driverRef.current = null;
+      activeFlightRef.current = null;
+      queuedRef.current = null;
+      busyRef.current = false;
+    };
+  }, []);
 
   const registerAnchor = useCallback((key: string, el: HTMLElement | null) => {
     if (el) {
@@ -76,12 +109,17 @@ export function SharedArtworkProvider({ children }: { children: ReactNode }) {
         }
 
         busyRef.current = true;
+        if (pendingRafRef.current !== null) {
+          cancelAnimationFrame(pendingRafRef.current);
+        }
         // Wait one animation frame for target view to mount and lay out
-        requestAnimationFrame(() => {
+        pendingRafRef.current = requestAnimationFrame(() => {
+          pendingRafRef.current = null;
           const toRect = getRect(opts.toKey);
           if (!toRect) {
             busyRef.current = false;
-            setFlying(null);
+            activeFlightRef.current = null;
+            setFlight(null);
             setHiddenKeys(new Set());
             const next = queuedRef.current;
             queuedRef.current = null;
@@ -89,29 +127,27 @@ export function SharedArtworkProvider({ children }: { children: ReactNode }) {
             return;
           }
 
-          const fromRadius = opts.fromRadius ?? 12;
-          const toRadius = opts.toRadius ?? 16;
-          setHiddenKeys(new Set([opts.fromKey, opts.toKey]));
-
-          const initial: FlyingArtworkState = {
+          const nextFlight: ActiveFlight = {
             key: `${opts.fromKey}->${opts.toKey}`,
             imageUrl: opts.imageUrl,
             from: fromRect,
             to: toRect,
-            fromRadius,
-            toRadius,
-            progress: 0,
+            fromRadius: opts.fromRadius ?? 12,
+            toRadius: opts.toRadius ?? 16,
           };
-          setFlying(initial);
+          activeFlightRef.current = nextFlight;
+          setHiddenKeys(new Set([opts.fromKey, opts.toKey]));
+          setFlight(nextFlight);
 
           driverRef.current?.stop();
           const driver = new SpringDriver(0, (p) => {
-            setFlying((prev) => (prev ? { ...prev, progress: p } : null));
+            applyFlightFrame(p);
           });
           driverRef.current = driver;
           driver.animateTo(1, playerSettleSpring(opts.durationMs ?? 380), {
             onComplete: () => {
-              setFlying(null);
+              activeFlightRef.current = null;
+              setFlight(null);
               setHiddenKeys(new Set());
               busyRef.current = false;
               const next = queuedRef.current;
@@ -128,32 +164,38 @@ export function SharedArtworkProvider({ children }: { children: ReactNode }) {
         execute();
       }
     },
-    [getRect],
+    [applyFlightFrame, getRect],
+  );
+
+  const contextValue = useMemo(
+    () => ({ registerAnchor, getRect, hiddenKeys, flyArtwork }),
+    [registerAnchor, getRect, hiddenKeys, flyArtwork],
   );
 
   return (
-    <SharedArtworkContext.Provider value={{ registerAnchor, getRect, hiddenKeys, flyArtwork }}>
+    <SharedArtworkContext.Provider value={contextValue}>
       {children}
-      {flying && (
+      {flight && (
         <div
+          ref={overlayRef}
           className="shared-artwork-flight"
           aria-hidden="true"
           style={{
             position: 'fixed',
             zIndex: 450,
             pointerEvents: 'none',
-            left: flying.from.left + (flying.to.left - flying.from.left) * flying.progress,
-            top: flying.from.top + (flying.to.top - flying.from.top) * flying.progress,
-            width: flying.from.width + (flying.to.width - flying.from.width) * flying.progress,
-            height: flying.from.height + (flying.to.height - flying.from.height) * flying.progress,
-            borderRadius:
-              flying.fromRadius + (flying.toRadius - flying.fromRadius) * flying.progress,
+            left: flight.from.left,
+            top: flight.from.top,
+            width: flight.from.width,
+            height: flight.from.height,
+            transformOrigin: '0 0',
+            borderRadius: flight.fromRadius,
             overflow: 'hidden',
-            willChange: 'left, top, width, height, border-radius',
+            willChange: 'transform, border-radius',
           }}
         >
           <img
-            src={flying.imageUrl}
+            src={flight.imageUrl}
             alt=""
             style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
           />

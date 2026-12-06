@@ -149,11 +149,13 @@ export async function extractFlowingPalette(
       colors,
       average: [totalR / 9, totalG / 9, totalB / 9],
     };
+    if (paletteCache.size >= 128) {
+      const oldestKey = paletteCache.keys().next().value;
+      if (oldestKey !== undefined) paletteCache.delete(oldestKey);
+    }
     paletteCache.set(key, palette);
     return palette;
   } catch {
-    const fb = fallbackPaletteForSeed(seed);
-    paletteCache.set(key, fb);
-    return fb;
+    return fallbackPaletteForSeed(seed);
   }
 }

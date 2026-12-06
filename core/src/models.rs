@@ -145,7 +145,7 @@ pub struct Track {
     pub song_id: Option<String>,
     #[serde(default)]
     pub lrc_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub local_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_id: Option<String>,
@@ -570,11 +570,8 @@ pub enum ResolverKind {
 }
 
 impl ResolverKind {
-    pub const ALL: [ResolverKind; 3] = [
-        ResolverKind::Meting,
-        ResolverKind::Chksz,
-        ResolverKind::Unm,
-    ];
+    pub const ALL: [ResolverKind; 3] =
+        [ResolverKind::Meting, ResolverKind::Chksz, ResolverKind::Unm];
 
     pub fn as_str(&self) -> &'static str {
         match self {

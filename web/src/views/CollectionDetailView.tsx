@@ -3,6 +3,7 @@ import { ArrowLeft, Download, Heart, Loader2, Music, Play } from 'lucide-react';
 import {
   api,
   bestQuality,
+  formatTime,
   qualityLabel,
   type CollectionDetail,
   type CollectionSummary,
@@ -152,11 +153,11 @@ export function CollectionDetailView({
                   )}
                 </div>
 
-                <div className="track-main">
-                  <div className="track-title" title={track.name}>
+                <div className="track-title-col">
+                  <div className="track-name" title={track.name}>
                     {track.name}
                   </div>
-                  <div className="track-sub" title={track.singer}>
+                  <div className="track-singer" title={track.singer}>
                     {track.singer}
                   </div>
                 </div>
@@ -169,7 +170,9 @@ export function CollectionDetailView({
                   <span className="quality-tag">{qualityLabel(q)}</span>
                 </div>
 
-                <div className="track-duration tabular">{track.interval}</div>
+                <div className="track-duration tabular">
+                  {track.interval || formatTime(track.durationSecs)}
+                </div>
 
                 <div className="track-actions">
                   <button
@@ -177,6 +180,7 @@ export function CollectionDetailView({
                     className="icon-btn"
                     onClick={() => onPlay(track, tracks)}
                     title={t('track.play')}
+                    aria-label={t('track.play')}
                   >
                     <Play size={15} strokeWidth={1.9} fill="currentColor" />
                   </button>
@@ -185,6 +189,7 @@ export function CollectionDetailView({
                     className="icon-btn"
                     onClick={() => onDownload([track])}
                     title={t('track.download')}
+                    aria-label={t('track.download')}
                   >
                     <Download size={15} strokeWidth={1.8} />
                   </button>
@@ -193,6 +198,7 @@ export function CollectionDetailView({
                     className={`icon-btn${isSaved ? ' active' : ''}`}
                     onClick={() => onToggleSave(track)}
                     title={isSaved ? t('track.unsave') : t('track.save')}
+                    aria-label={isSaved ? t('track.unsave') : t('track.save')}
                   >
                     <Heart size={15} strokeWidth={1.8} fill={isSaved ? 'currentColor' : 'none'} />
                   </button>

@@ -195,10 +195,7 @@ impl SourceManager {
         if trimmed.len() > 2 * 1024 * 1024 {
             return Err("Script exceeds 2 MiB limit".into());
         }
-        let fallback_name = filename
-            .trim()
-            .trim_end_matches(".js")
-            .trim();
+        let fallback_name = filename.trim().trim_end_matches(".js").trim();
         let fallback_name = if fallback_name.is_empty() {
             "Custom LX Script"
         } else {
@@ -228,6 +225,7 @@ impl SourceManager {
         let sb = ScriptSandbox::load(record.clone(), self.client.clone()).await?;
         let mut persisted = record;
         persisted.declared_platforms = sb.declared_platforms();
+        let _lock = self.sync_lock.lock().await;
         self.storage
             .upsert_source_script(&persisted)
             .map_err(|e| e.to_string())?;
@@ -240,6 +238,7 @@ impl SourceManager {
     }
 
     pub async fn set_script_enabled(&self, id: &str, enabled: bool) -> Result<bool, String> {
+        let _lock = self.sync_lock.lock().await;
         let updated = self
             .storage
             .set_source_script_enabled(id, enabled)
@@ -251,6 +250,7 @@ impl SourceManager {
     }
 
     pub async fn delete_script(&self, id: &str) -> Result<bool, String> {
+        let _lock = self.sync_lock.lock().await;
         let deleted = self
             .storage
             .delete_source_script(id)
