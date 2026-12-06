@@ -321,19 +321,28 @@ async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Jso
     if query.is_empty() {
         return Json(json!({ "tracks": [], "query": "" }));
     }
-    let platform_raw = q.platform.as_deref().unwrap_or("all");
+    let platform_raw = q.platform.as_deref().unwrap_or("all").trim();
     let effective_mode = match q.mode.as_deref().map(str::trim) {
         Some("streaming") => AppMode::Streaming,
         Some("local") => AppMode::Local,
         _ => st.storage.get_settings().app_mode,
     };
 
-    // Official Streaming Mode search (or explicit YouTube Music query): NetEase + QQ Music + YouTube Music
-    if platform_raw == "ytm" || (effective_mode == AppMode::Streaming && platform_raw != "plugin") {
-        let sp_filter = if platform_raw == "all" || platform_raw.is_empty() {
+    // Official Streaming Mode search (or explicit YouTube Music query/alias): NetEase + QQ Music + YouTube Music
+    let parsed_streaming = StreamingPlatform::parse(platform_raw);
+    if parsed_streaming == Some(StreamingPlatform::Ytm)
+        || (effective_mode == AppMode::Streaming && !platform_raw.eq_ignore_ascii_case("plugin"))
+    {
+        let sp_filter = if platform_raw.eq_ignore_ascii_case("all") || platform_raw.is_empty() {
             None
+        } else if let Some(sp) = parsed_streaming {
+            Some(sp)
         } else {
-            StreamingPlatform::parse(platform_raw)
+            return Json(json!({
+                "query": query,
+                "platform": platform_raw,
+                "tracks": [],
+            }));
         };
         let tracks = st.streaming.search(query, sp_filter, q.page, q.limit).await;
         return Json(json!({
@@ -343,7 +352,7 @@ async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Jso
         }));
     }
 
-    if platform_raw == "plugin" {
+    if platform_raw.eq_ignore_ascii_case("plugin") {
         let tracks = st.plugins.search_all(query, q.page, q.limit).await;
         return Json(json!({
             "query": query,
@@ -351,10 +360,16 @@ async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Jso
             "tracks": tracks,
         }));
     }
-    let platform = if platform_raw == "all" || platform_raw.is_empty() {
+    let platform = if platform_raw.eq_ignore_ascii_case("all") || platform_raw.is_empty() {
         None
+    } else if let Some(p) = Platform::parse(platform_raw).filter(Platform::is_built_in_online) {
+        Some(p)
     } else {
-        Platform::parse(platform_raw).filter(Platform::is_built_in_online)
+        return Json(json!({
+            "query": query,
+            "platform": platform_raw,
+            "tracks": [],
+        }));
     };
     let (mut tracks, plugin_tracks) = tokio::join!(
         platforms::aggregate_search(&st.client, query, platform, q.page, q.limit),

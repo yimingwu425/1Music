@@ -18,10 +18,13 @@ import {
   Volume2,
 } from 'lucide-react';
 import {
+  canDownloadTrack,
   formatTime,
   qualityLabel,
+  type AppMode,
   type PlayerSnapshot,
   type Quality,
+  type StreamingPlatform,
   type Track,
 } from '../api/client';
 import type { Language, TranslationKey } from '../i18n';
@@ -98,6 +101,7 @@ function mergeLyrics(lyric: string, tlyric: string): ParsedLyricLine[] {
 }
 
 export interface PlayDetailViewProps {
+  mode: AppMode;
   player: PlayerSnapshot;
   progress: number;
   duration: number;
@@ -121,10 +125,12 @@ export interface PlayDetailViewProps {
   onDownload: (track: Track) => void;
   onRetry: () => void;
   onResync: () => void;
+  onOpenLogin: (platform: StreamingPlatform) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
 export function PlayDetailView({
+  mode,
   player,
   progress,
   duration,
@@ -148,6 +154,7 @@ export function PlayDetailView({
   onDownload,
   onRetry,
   onResync,
+  onOpenLogin,
   t,
 }: PlayDetailViewProps) {
   const track = player.track;
@@ -396,12 +403,14 @@ export function PlayDetailView({
       {player.status === 'failed' && player.failure && (
         <div className="play-detail-error-slot">
           <PlaybackErrorBanner
+            mode={mode}
             failure={player.failure}
             track={track}
             language={language}
             onRetry={onRetry}
             onResync={onResync}
             onDownload={onDownload}
+            onOpenLogin={onOpenLogin}
             t={t}
           />
         </div>
@@ -417,7 +426,7 @@ export function PlayDetailView({
               style={{ opacity: heroHidden ? 0 : 1 }}
             >
               {track.picUrl ? (
-                <img src={track.picUrl} alt={track.name} />
+                <img src={track.picUrl} alt={track.name} referrerPolicy="no-referrer" />
               ) : (
                 <Music size={64} strokeWidth={1.25} style={{ opacity: 0.4 }} />
               )}
@@ -445,15 +454,17 @@ export function PlayDetailView({
               >
                 <Heart size={16} strokeWidth={1.9} fill={isSaved ? 'currentColor' : 'none'} />
               </button>
-              <button
-                type="button"
-                className="detail-pill-icon"
-                onClick={() => onDownload(track)}
-                title={t('track.download')}
-                aria-label={t('track.download')}
-              >
-                <Download size={16} strokeWidth={1.9} />
-              </button>
+              {canDownloadTrack(track, mode) && (
+                <button
+                  type="button"
+                  className="detail-pill-icon"
+                  onClick={() => onDownload(track)}
+                  title={t('track.download')}
+                  aria-label={t('track.download')}
+                >
+                  <Download size={16} strokeWidth={1.9} />
+                </button>
+              )}
             </div>
           </div>
 

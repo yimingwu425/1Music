@@ -14,12 +14,23 @@ const YTM_ORIGIN: &str = "https://music.youtube.com";
 const WEB_REMIX_VERSION: &str = "1.20260114.03.00";
 const DESKTOP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct YtmCredentials {
     pub cookie: String,
     pub sapisid: String,
     pub visitor_data: String,
     pub data_sync_id: String,
+}
+
+impl std::fmt::Debug for YtmCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YtmCredentials")
+            .field("cookie", &"[REDACTED]")
+            .field("sapisid", &"[REDACTED]")
+            .field("visitor_data", &(!self.visitor_data.is_empty()))
+            .field("data_sync_id", &(!self.data_sync_id.is_empty()))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -30,17 +41,31 @@ pub struct YtmProfile {
     pub extra_label: String,
 }
 
+fn strip_cookie_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    }
+}
+
 pub fn parse_cookie_map(raw: &str) -> BTreeMap<String, String> {
-    let cleaned = raw.trim().strip_prefix("Cookie:").unwrap_or(raw).trim();
+    let cleaned = strip_cookie_prefix(raw);
     let mut map = BTreeMap::new();
     for part in cleaned.split(';') {
         let trimmed = part.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
             let val = v.trim();
-            if !key.is_empty() && !val.is_empty() {
-                map.insert(key.to_string(), val.to_string());
+            if key.is_empty()
+                || val.is_empty()
+                || key.bytes().any(|b| !(0x20..0x7f).contains(&b))
+                || val.bytes().any(|b| !(0x20..0x7f).contains(&b))
+            {
+                continue;
             }
+            map.insert(key.to_string(), val.to_string());
         }
     }
     map
@@ -61,26 +86,54 @@ pub fn build_sapisidhash(secret: &str, origin: &str, ts_secs: u64) -> String {
     format!("SAPISIDHASH {ts_secs}_{digest}")
 }
 
+fn validate_optional_header_field(val: Option<&str>, name: &str) -> Result<String, String> {
+    let cleaned = val.unwrap_or("").trim();
+    if cleaned.is_empty() {
+        return Ok(String::new());
+    }
+    if cleaned.len() > 1024 || cleaned.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        return Err(format!("invalid {name} value"));
+    }
+    reqwest::header::HeaderValue::from_str(cleaned)
+        .map_err(|_| format!("invalid {name} header value"))?;
+    Ok(cleaned.to_string())
+}
+
 pub fn parse_credentials(
     raw_cookie: &str,
     visitor_data: Option<&str>,
     data_sync_id: Option<&str>,
 ) -> Result<YtmCredentials, String> {
-    let cleaned = raw_cookie
-        .trim()
-        .strip_prefix("Cookie:")
-        .unwrap_or(raw_cookie)
-        .trim()
-        .to_string();
-    let sapisid = extract_sapisid(&cleaned).ok_or_else(|| {
-        "YouTube Music Cookie 缺少 SAPISID / __Secure-3PAPISID / Missing SAPISID in YouTube Music cookie"
-            .to_string()
+    if raw_cookie.len() > 32 * 1024 {
+        return Err("Cookie 长度超出限制 / Cookie exceeds 32 KiB limit".into());
+    }
+    let map = parse_cookie_map(raw_cookie);
+    let sapisid = map
+        .get("__Secure-3PAPISID")
+        .or_else(|| map.get("SAPISID"))
+        .or_else(|| map.get("__Secure-1PAPISID"))
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "YouTube Music Cookie 缺少 SAPISID / __Secure-3PAPISID / Missing SAPISID in YouTube Music cookie"
+                .to_string()
+        })?;
+    let cookie = map
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    reqwest::header::HeaderValue::from_str(&cookie).map_err(|_| {
+        "Cookie 包含非法请求头字符 / Cookie contains invalid header bytes".to_string()
     })?;
+    let visitor_data = validate_optional_header_field(visitor_data, "visitorData")?;
+    let data_sync_id = validate_optional_header_field(data_sync_id, "dataSyncId")?;
+
     Ok(YtmCredentials {
-        cookie: cleaned,
+        cookie,
         sapisid,
-        visitor_data: visitor_data.unwrap_or("").trim().to_string(),
-        data_sync_id: data_sync_id.unwrap_or("").trim().to_string(),
+        visitor_data,
+        data_sync_id,
     })
 }
 
@@ -108,7 +161,10 @@ pub async fn fetch_visitor_data(client: &Client, cookie_opt: Option<&str>) -> St
     let Ok(text) = resp.text().await else {
         return String::new();
     };
-    let trimmed = text.strip_prefix(")]}'\n").unwrap_or(&text);
+    let trimmed = text
+        .strip_prefix(")]}'")
+        .map(str::trim_start)
+        .unwrap_or(&text);
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
         return String::new();
     };
@@ -479,6 +535,7 @@ const PLAYER_PROFILES: &[PlayerClientProfile] = &[
 pub async fn resolve_official_playback(
     client: &Client,
     creds_opt: Option<&YtmCredentials>,
+    anon_visitor_data: Option<&str>,
     track: &Track,
     preferred_quality: Quality,
 ) -> Result<OfficialAudio, String> {
@@ -486,6 +543,11 @@ pub async fn resolve_official_playback(
     if video_id.is_empty() {
         return Err("missing YouTube Music videoId".into());
     }
+
+    let visitor = creds_opt
+        .map(|c| c.visitor_data.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| anon_visitor_data.filter(|s| !s.is_empty()));
 
     let target_bitrate: u64 = match preferred_quality {
         Quality::Flac24Bit | Quality::Flac | Quality::Mp3320k => 256_000,
@@ -500,10 +562,8 @@ pub async fn resolve_official_playback(
         client_obj.insert("gl".into(), json!("US"));
         client_obj.insert("hl".into(), json!("en-US"));
         (profile.extra_client_fields)(&mut client_obj);
-        if let Some(c) = creds_opt {
-            if !c.visitor_data.is_empty() {
-                client_obj.insert("visitorData".into(), json!(c.visitor_data));
-            }
+        if let Some(vd) = visitor {
+            client_obj.insert("visitorData".into(), json!(vd));
         }
 
         let payload = json!({
@@ -517,13 +577,19 @@ pub async fn resolve_official_playback(
             .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
             .timeout(Duration::from_secs(10))
             .header("User-Agent", profile.user_agent)
-            .header("Origin", YTM_ORIGIN)
-            .header("Referer", "https://music.youtube.com/")
             .header("X-YouTube-Client-Name", profile.client_id)
             .header("X-YouTube-Client-Version", profile.version)
             .header("Content-Type", "application/json");
 
+        if let Some(vd) = visitor {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+
         if profile.use_auth {
+            req = req
+                .header("Origin", YTM_ORIGIN)
+                .header("X-Origin", YTM_ORIGIN)
+                .header("Referer", "https://music.youtube.com/");
             if let Some(creds) = creds_opt {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -533,14 +599,18 @@ pub async fn resolve_official_playback(
                 req = req
                     .header("Cookie", &creds.cookie)
                     .header("Authorization", auth)
-                    .header("X-Goog-AuthUser", "0");
+                    .header("X-Goog-AuthUser", "0")
+                    .header("X-Youtube-Bootstrap-Logged-In", "true");
+                if let Some(pid) = page_id_from_sync_id(&creds.data_sync_id) {
+                    req = req.header("X-Goog-PageId", pid);
+                }
             }
         }
 
         let resp = match req.json(&payload).send().await {
             Ok(r) => r,
             Err(e) => {
-                last_err = format!("{} request failed: {e}", profile.name);
+                last_err = format!("{} request failed: {}", profile.name, e.without_url());
                 continue;
             }
         };
@@ -576,8 +646,11 @@ pub async fn resolve_official_playback(
             };
             let mut headers = HashMap::new();
             headers.insert("User-Agent".into(), profile.user_agent.into());
-            headers.insert("Origin".into(), YTM_ORIGIN.into());
-            headers.insert("Referer".into(), "https://music.youtube.com/".into());
+            // Only attach web Origin/Referer for WEB_REMIX; native mobile/VR streams reject web Origin
+            if profile.use_auth {
+                headers.insert("Origin".into(), YTM_ORIGIN.into());
+                headers.insert("Referer".into(), "https://music.youtube.com/".into());
+            }
             return Ok(OfficialAudio {
                 url,
                 quality: resolved_q,
@@ -600,8 +673,9 @@ pub fn pick_best_audio_format(
     formats: &[Value],
     target_bitrate: u64,
 ) -> Option<(String, String, u64)> {
-    let mut mp4_candidates: Vec<(String, String, u64)> = Vec::new();
-    let mut other_candidates: Vec<(String, String, u64)> = Vec::new();
+    // Tuple: (url, mime, bitrate, is_non_default_dub)
+    let mut mp4_candidates: Vec<(String, String, u64, bool)> = Vec::new();
+    let mut other_candidates: Vec<(String, String, u64, bool)> = Vec::new();
 
     for f in formats {
         let Some(url) = f
@@ -622,6 +696,10 @@ pub fn pick_best_audio_format(
         {
             continue;
         }
+        let is_non_default_dub = f
+            .pointer("/audioTrack/audioIsDefault")
+            .and_then(|v| v.as_bool())
+            == Some(false);
         let mime = mime_full
             .split(';')
             .next()
@@ -635,9 +713,9 @@ pub fn pick_best_audio_format(
             .unwrap_or(128_000);
 
         if mime == "audio/mp4" {
-            mp4_candidates.push((url.to_string(), mime, bitrate));
+            mp4_candidates.push((url.to_string(), mime, bitrate, is_non_default_dub));
         } else {
-            other_candidates.push((url.to_string(), mime, bitrate));
+            other_candidates.push((url.to_string(), mime, bitrate, is_non_default_dub));
         }
     }
 
@@ -650,8 +728,10 @@ pub fn pick_best_audio_format(
     if pool.is_empty() {
         return None;
     }
-    pool.sort_by_key(|(_, _, br)| br.abs_diff(target_bitrate));
-    pool.first().cloned()
+    // Prefer default audio track over non-default language dubs, then closest bitrate
+    pool.sort_by_key(|(_, _, br, non_default)| (*non_default, br.abs_diff(target_bitrate)));
+    pool.first()
+        .map(|(url, mime, br, _)| (url.clone(), mime.clone(), *br))
 }
 
 fn extract_runs_text(val: Option<&Value>) -> Option<String> {
@@ -916,14 +996,19 @@ fn parse_mmss(text: &str) -> Option<f64> {
         let m: u64 = parts[0].parse().ok()?;
         let s: u64 = parts[1].parse().ok()?;
         if s < 60 {
-            return Some((m * 60 + s) as f64);
+            let secs = m.checked_mul(60)?.checked_add(s)?;
+            return Some(secs as f64);
         }
     } else if parts.len() == 3 {
         let h: u64 = parts[0].parse().ok()?;
         let m: u64 = parts[1].parse().ok()?;
         let s: u64 = parts[2].parse().ok()?;
         if m < 60 && s < 60 {
-            return Some((h * 3600 + m * 60 + s) as f64);
+            let secs = h
+                .checked_mul(3600)?
+                .checked_add(m.checked_mul(60)?)?
+                .checked_add(s)?;
+            return Some(secs as f64);
         }
     }
     None

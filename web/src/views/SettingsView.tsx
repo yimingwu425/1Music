@@ -114,6 +114,7 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [tokenCopied, setTokenCopied] = useState(false);
+  const [loggingOutPlatform, setLoggingOutPlatform] = useState<StreamingPlatform | null>(null);
 
   // Third-party resolver local drafts & test state
   const [resolverDrafts, setResolverDrafts] = useState<Partial<Record<ResolverKind, ResolverConfig>>>(
@@ -133,6 +134,16 @@ export function SettingsView({
 
   const lxFileInputRef = useRef<HTMLInputElement | null>(null);
   const pluginFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleLogoutStreaming = async (platform: StreamingPlatform) => {
+    if (loggingOutPlatform) return;
+    setLoggingOutPlatform(platform);
+    try {
+      await onLogoutStreaming(platform);
+    } finally {
+      setLoggingOutPlatform(null);
+    }
+  };
 
   const downloadDir =
     draft && draft.base === settings.downloadDir ? draft.value : settings.downloadDir;
@@ -317,7 +328,8 @@ export function SettingsView({
                     <button
                       type="button"
                       className="btn-ghost"
-                      onClick={() => void onLogoutStreaming(acc.platform)}
+                      disabled={loggingOutPlatform === acc.platform}
+                      onClick={() => void handleLogoutStreaming(acc.platform)}
                     >
                       <LogOut size={13} strokeWidth={1.9} />
                       {t('streaming.signOut')}

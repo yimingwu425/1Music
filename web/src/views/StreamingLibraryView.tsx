@@ -16,6 +16,7 @@ import {
   bestQuality,
   formatTime,
   qualityLabel,
+  safeRemoteImageUrl,
   type CollectionSummary,
   type StreamingAccountStatus,
   type StreamingLibraryOverview,
@@ -52,9 +53,11 @@ export function StreamingLibraryView({
   t,
 }: StreamingLibraryViewProps) {
   const [reloadSeq, setReloadSeq] = useState(0);
+  const [loggingOut, setLoggingOut] = useState<StreamingPlatform | null>(null);
   const [loaded, setLoaded] = useState<{
     key: string;
-    overview: StreamingLibraryOverview;
+    overview: StreamingLibraryOverview | null;
+    failed: boolean;
   } | null>(null);
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
 
@@ -72,27 +75,35 @@ export function StreamingLibraryView({
       .streamingLibrary()
       .then((data) => {
         if (!cancelled) {
-          setLoaded({ key: requestKey, overview: data });
+          setLoaded({ key: requestKey, overview: data, failed: false });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setLoaded((prev) =>
-            prev
-              ? { key: requestKey, overview: prev.overview }
-              : { key: requestKey, overview: { accounts, playlists: [], dailySongs: [] } },
-          );
+          setLoaded({ key: requestKey, overview: null, failed: true });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [accounts, anyLoggedIn, requestKey]);
+  }, [anyLoggedIn, requestKey]);
 
-  const loading = anyLoggedIn && loaded?.key !== requestKey;
-  const overview = anyLoggedIn ? loaded?.overview ?? null : null;
+  const isCurrent = loaded?.key === requestKey;
+  const loading = anyLoggedIn && !isCurrent;
+  const failed = anyLoggedIn && isCurrent && loaded.failed;
+  const overview = anyLoggedIn && isCurrent ? loaded.overview : null;
   const playlists = overview?.playlists ?? [];
   const dailySongs = overview?.dailySongs ?? [];
+
+  const handleLogout = async (platform: StreamingPlatform) => {
+    if (loggingOut) return;
+    setLoggingOut(platform);
+    try {
+      await onLogout(platform);
+    } finally {
+      setLoggingOut(null);
+    }
+  };
 
   return (
     <section aria-label={t('streaming.libraryTitle')} data-testid="streaming-library-view">
@@ -123,11 +134,13 @@ export function StreamingLibraryView({
         <div className="streaming-account-grid">
           {accounts.map((acc) => {
             const label = t(`streaming.platform.${acc.platform}` as TranslationKey);
+            const safeAvatar = safeRemoteImageUrl(acc.avatarUrl);
             return (
               <LiquidGlassSurface
                 key={acc.platform}
                 enabled={liquidGlassEnabled}
                 variant="card"
+                interactive={false}
                 className={`streaming-account-card streaming-account-${acc.platform}${
                   acc.loggedIn ? ' connected' : ''
                 }`}
@@ -135,8 +148,12 @@ export function StreamingLibraryView({
               >
                 <div className="streaming-account-head">
                   <div className="streaming-account-avatar">
-                    {acc.loggedIn && acc.avatarUrl ? (
-                      <img src={acc.avatarUrl} alt={acc.nickname || label} />
+                    {acc.loggedIn && safeAvatar ? (
+                      <img
+                        src={safeAvatar}
+                        alt={acc.nickname || label}
+                        referrerPolicy="no-referrer"
+                      />
                     ) : (
                       <span className={`platform-dot platform-dot-${acc.platform}`} />
                     )}
@@ -155,9 +172,7 @@ export function StreamingLibraryView({
                 </div>
 
                 <div className="streaming-account-footer">
-                  <span
-                    className={`streaming-status-pill${acc.loggedIn ? ' ok' : ''}`}
-                  >
+                  <span className={`streaming-status-pill${acc.loggedIn ? ' ok' : ''}`}>
                     {acc.loggedIn ? t('streaming.connected') : t('streaming.disconnected')}
                   </span>
 
@@ -165,7 +180,8 @@ export function StreamingLibraryView({
                     <button
                       type="button"
                       className="btn-ghost streaming-account-btn"
-                      onClick={() => void onLogout(acc.platform)}
+                      disabled={loggingOut === acc.platform}
+                      onClick={() => void handleLogout(acc.platform)}
                       data-testid={`streaming-logout-${acc.platform}`}
                     >
                       <LogOut size={13} strokeWidth={1.9} />
@@ -190,14 +206,41 @@ export function StreamingLibraryView({
       </div>
 
       {!anyLoggedIn ? (
-        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+        >
           <Disc3 size={34} strokeWidth={1.4} />
           <p>{t('streaming.emptyLibrary')}</p>
         </LiquidGlassSurface>
-      ) : loading && playlists.length === 0 && dailySongs.length === 0 ? (
-        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+      ) : loading ? (
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+        >
           <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
           <p>{t('discover.loading')}</p>
+        </LiquidGlassSurface>
+      ) : failed || (playlists.length === 0 && dailySongs.length === 0) ? (
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+        >
+          <Disc3 size={34} strokeWidth={1.4} />
+          <p>{failed ? t('discover.empty') : t('streaming.emptyLibraryLoaded')}</p>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setReloadSeq((n) => n + 1)}
+          >
+            {t('player.retry')}
+          </button>
         </LiquidGlassSurface>
       ) : (
         <div className="discover-sections">
@@ -212,6 +255,7 @@ export function StreamingLibraryView({
                   const isPlaying = currentTrackId === track.id;
                   const isSaved = savedIds.has(track.id);
                   const best = bestQuality(track);
+                  const safePic = safeRemoteImageUrl(track.picUrl);
                   return (
                     <div
                       key={track.id}
@@ -220,8 +264,13 @@ export function StreamingLibraryView({
                       onDoubleClick={() => onPlay(track, dailySongs)}
                     >
                       <div className="track-cover">
-                        {track.picUrl ? (
-                          <img src={track.picUrl} alt={track.name} loading="lazy" />
+                        {safePic ? (
+                          <img
+                            src={safePic}
+                            alt={track.name}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                          />
                         ) : (
                           <Music size={18} strokeWidth={1.6} />
                         )}
@@ -287,6 +336,7 @@ export function StreamingLibraryView({
                 {playlists.map((item) => {
                   const sharedKey = `library-${item.source}-${item.id}`;
                   const hidden = hiddenKeys.has(sharedKey);
+                  const safeCover = safeRemoteImageUrl(item.coverUrl);
                   return (
                     <button
                       key={sharedKey}
@@ -300,8 +350,13 @@ export function StreamingLibraryView({
                           className="collection-card-art"
                           style={{ opacity: hidden ? 0 : 1 }}
                         >
-                          {item.coverUrl ? (
-                            <img src={item.coverUrl} alt={item.title} loading="lazy" />
+                          {safeCover ? (
+                            <img
+                              src={safeCover}
+                              alt={item.title}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                            />
                           ) : (
                             <div className="collection-card-placeholder">
                               <Music size={30} strokeWidth={1.4} />

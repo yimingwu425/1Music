@@ -2474,6 +2474,8 @@ button:disabled {
 .streaming-account-card {
   padding: 16px 18px;
   border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--edge-glass);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -2552,8 +2554,8 @@ button:disabled {
 }
 
 .streaming-status-pill.ok {
-  background: rgb(30 199 106 / 0.16);
-  color: #1ec76a;
+  background: var(--success-bg);
+  color: var(--success-fg);
 }
 
 .streaming-account-btn {
@@ -2622,6 +2624,7 @@ button:disabled {
   z-index: calc(var(--z-toast) - 10);
   background: rgb(0 0 0 / 0.56);
   backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   display: grid;
   place-items: center;
   padding: 20px;
@@ -2629,8 +2632,12 @@ button:disabled {
 
 .streaming-modal-card {
   width: min(460px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
   padding: 22px 24px;
   border-radius: 22px;
+  background: var(--surface-strong);
+  border: 1px solid var(--edge-glass);
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -2707,7 +2714,7 @@ button:disabled {
   inset: 0;
   border-radius: 18px;
   background: rgb(255 255 255 / 0.88);
-  color: #1ec76a;
+  color: #0e8a48;
   display: grid;
   place-items: center;
 }
@@ -2759,6 +2766,16 @@ button:disabled {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
+}
+
+.streaming-extra-fields > div {
+  min-width: 0;
+}
+
+@media (max-width: 480px) {
+  .streaming-extra-fields {
+    grid-template-columns: 1fr;
+  }
 }
 
 .streaming-error-box {

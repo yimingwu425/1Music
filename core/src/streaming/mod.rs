@@ -30,17 +30,32 @@ pub struct OfficialAudio {
     pub source_label: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum QrBackendState {
     Netease { unikey: String },
     Qq { qrsig: String },
     WeChat { wx_uuid: String, scanned: bool },
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for QrBackendState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Netease { .. } => write!(f, "Netease {{ unikey: [REDACTED] }}"),
+            Self::Qq { .. } => write!(f, "Qq {{ qrsig: [REDACTED] }}"),
+            Self::WeChat { scanned, .. } => f
+                .debug_struct("WeChat")
+                .field("wx_uuid", &"[REDACTED]")
+                .field("scanned", scanned)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct ActiveQrSession {
     state: QrBackendState,
     expires_at: i64,
+    poll_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub struct StreamingManager {
@@ -48,6 +63,7 @@ pub struct StreamingManager {
     storage: Arc<Storage>,
     events: broadcast::Sender<ServerEvent>,
     qr_sessions: Mutex<HashMap<String, ActiveQrSession>>,
+    anon_ytm_visitor: tokio::sync::RwLock<Option<String>>,
 }
 
 impl StreamingManager {
@@ -61,7 +77,23 @@ impl StreamingManager {
             storage,
             events,
             qr_sessions: Mutex::new(HashMap::new()),
+            anon_ytm_visitor: tokio::sync::RwLock::new(None),
         })
+    }
+
+    async fn get_or_fetch_anon_ytm_visitor(&self) -> Option<String> {
+        if let Some(cached) = self.anon_ytm_visitor.read().await.clone() {
+            if !cached.is_empty() {
+                return Some(cached);
+            }
+        }
+        let fetched = youtube::fetch_visitor_data(&self.client, None).await;
+        if !fetched.is_empty() {
+            *self.anon_ytm_visitor.write().await = Some(fetched.clone());
+            Some(fetched)
+        } else {
+            None
+        }
     }
 
     pub fn list_account_statuses(&self) -> Vec<StreamingAccountStatus> {
@@ -152,7 +184,14 @@ impl StreamingManager {
         {
             let mut guard = self.qr_sessions.lock_or_recover();
             Self::prune_qr_sessions(&mut guard);
-            guard.insert(session_id.clone(), ActiveQrSession { state, expires_at });
+            guard.insert(
+                session_id.clone(),
+                ActiveQrSession {
+                    state,
+                    expires_at,
+                    poll_lock: Arc::new(tokio::sync::Mutex::new(())),
+                },
+            );
         }
 
         Ok(QrLoginSession {
@@ -166,6 +205,28 @@ impl StreamingManager {
     }
 
     pub async fn poll_qr_login(&self, session_id: &str) -> Result<QrPollResult, String> {
+        let poll_lock = {
+            let mut guard = self.qr_sessions.lock_or_recover();
+            Self::prune_qr_sessions(&mut guard);
+            guard.get(session_id).map(|s| s.poll_lock.clone())
+        };
+        let Some(poll_lock) = poll_lock else {
+            return Ok(QrPollResult {
+                status: "expired".into(),
+                message: "二维码已过期，请刷新重试".into(),
+                account: None,
+            });
+        };
+
+        // Serialize concurrent polls for the same QR session so single-use OAuth codes cannot race
+        let Ok(_poll_guard) = poll_lock.try_lock() else {
+            return Ok(QrPollResult {
+                status: "waiting".into(),
+                message: "等待扫码确认…".into(),
+                account: None,
+            });
+        };
+
         let session = {
             let mut guard = self.qr_sessions.lock_or_recover();
             Self::prune_qr_sessions(&mut guard);
@@ -727,14 +788,19 @@ impl StreamingManager {
                     platforms::search_platform(&self.client, Platform::Tx, query, page, per_limit)
                         .await
                 }
-                StreamingPlatform::Ytm => tokio::time::timeout(
-                    Duration::from_secs(6),
-                    youtube::search_songs(&self.client, ytm_creds.as_ref(), query, per_limit),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default(),
+                StreamingPlatform::Ytm => {
+                    if page > 1 {
+                        return Vec::new();
+                    }
+                    tokio::time::timeout(
+                        Duration::from_secs(6),
+                        youtube::search_songs(&self.client, ytm_creds.as_ref(), query, per_limit),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default()
+                }
             };
         }
 
@@ -742,6 +808,9 @@ impl StreamingManager {
             platforms::search_platform(&self.client, Platform::Wy, query, page, per_limit),
             platforms::search_platform(&self.client, Platform::Tx, query, page, per_limit),
             async {
+                if page > 1 {
+                    return Vec::new();
+                }
                 tokio::time::timeout(
                     Duration::from_secs(6),
                     youtube::search_songs(&self.client, ytm_creds.as_ref(), query, per_limit),
@@ -795,8 +864,19 @@ impl StreamingManager {
             }
             Platform::Ytm => {
                 let creds = self.load_ytm_creds();
-                youtube::resolve_official_playback(&self.client, creds.as_ref(), track, quality)
-                    .await
+                let anon_visitor = if creds.is_none() {
+                    self.get_or_fetch_anon_ytm_visitor().await
+                } else {
+                    None
+                };
+                youtube::resolve_official_playback(
+                    &self.client,
+                    creds.as_ref(),
+                    anon_visitor.as_deref(),
+                    track,
+                    quality,
+                )
+                .await
             }
             _ => Err("该曲目不属于流媒体官方平台（网易云 / QQ 音乐 / YouTube Music）".into()),
         }

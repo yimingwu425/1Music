@@ -1,27 +1,46 @@
-import { AlertCircle, Download, RefreshCw, RotateCcw } from 'lucide-react';
-import type { PlaybackFailure, Track } from '../api/client';
+import { AlertCircle, Download, LogIn, RefreshCw, RotateCcw } from 'lucide-react';
+import {
+  canDownloadTrack,
+  type AppMode,
+  type PlaybackFailure,
+  type StreamingPlatform,
+  type Track,
+} from '../api/client';
 import type { Language, TranslationKey } from '../i18n';
 
 interface PlaybackErrorBannerProps {
   failure: PlaybackFailure;
   track: Track | null;
   language: Language;
+  mode?: AppMode;
   onRetry: () => void;
   onResync: () => void;
   onDownload: (track: Track) => void;
-  t: (key: TranslationKey) => string;
+  onOpenLogin?: (platform: StreamingPlatform) => void;
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
+}
+
+function asStreamingPlatform(source?: string): StreamingPlatform | null {
+  if (source === 'wy' || source === 'tx' || source === 'ytm') return source;
+  return null;
 }
 
 export function PlaybackErrorBanner({
   failure,
   track,
   language,
+  mode = 'local',
   onRetry,
   onResync,
   onDownload,
+  onOpenLogin,
   t,
 }: PlaybackErrorBannerProps) {
   const summary = language === 'en' ? failure.summaryEn : failure.summary;
+  const streamingPlatform = asStreamingPlatform(track?.source);
+  const isOfficialFailure =
+    streamingPlatform !== null && (mode === 'streaming' || streamingPlatform === 'ytm');
+  const allowDownload = track !== null && canDownloadTrack(track, mode);
 
   return (
     <div className="error-banner" role="alert" data-testid="playback-error-banner">
@@ -49,15 +68,37 @@ export function PlaybackErrorBanner({
       )}
 
       <div className="error-actions">
-        <button type="button" className="btn-secondary" onClick={onRetry} data-testid="error-retry-btn">
+        <button
+          type="button"
+          className="btn-secondary"
+          onClick={onRetry}
+          data-testid="error-retry-btn"
+        >
           <RotateCcw size={13} strokeWidth={1.8} />
           {t('player.retry')}
         </button>
-        <button type="button" className="btn-secondary" onClick={onResync}>
-          <RefreshCw size={13} strokeWidth={1.8} />
-          {t('player.resync')}
-        </button>
-        {track && (
+
+        {isOfficialFailure && streamingPlatform && onOpenLogin ? (
+          <button
+            type="button"
+            className="btn-primary"
+            style={{ height: 32, padding: '0 12px', fontSize: 12.5 }}
+            onClick={() => onOpenLogin(streamingPlatform)}
+            data-testid="error-login-btn"
+          >
+            <LogIn size={13} strokeWidth={1.85} />
+            {t('streaming.loginToPlatform', {
+              platform: t(`streaming.platform.${streamingPlatform}` as TranslationKey),
+            })}
+          </button>
+        ) : (
+          <button type="button" className="btn-secondary" onClick={onResync}>
+            <RefreshCw size={13} strokeWidth={1.8} />
+            {t('player.resync')}
+          </button>
+        )}
+
+        {allowDownload && track && (
           <button type="button" className="btn-ghost" onClick={() => onDownload(track)}>
             <Download size={13} strokeWidth={1.8} />
             {t('player.tryDownload')}

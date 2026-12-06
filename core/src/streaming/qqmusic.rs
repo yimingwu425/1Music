@@ -11,17 +11,30 @@ use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 
 const DESKTOP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const ANDROID_QQMUSIC_UA: &str = "QQMusic 14090008(android 15)";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QqCredentials {
     pub uin: String,
     pub music_key: String,
     pub raw_cookie: String,
+    pub is_wechat: bool,
+}
+
+impl std::fmt::Debug for QqCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QqCredentials")
+            .field("uin", &self.uin)
+            .field("music_key", &"[REDACTED]")
+            .field("raw_cookie", &"[REDACTED]")
+            .field("is_wechat", &self.is_wechat)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -32,7 +45,7 @@ pub struct QqProfile {
     pub extra_label: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum QqQrPoll {
     Waiting,
     Scanned,
@@ -45,6 +58,39 @@ pub enum QqQrPoll {
     },
 }
 
+impl std::fmt::Debug for QqQrPoll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Waiting => write!(f, "Waiting"),
+            Self::Scanned => write!(f, "Scanned"),
+            Self::Expired => write!(f, "Expired"),
+            Self::Rejected(m) => f.debug_tuple("Rejected").field(m).finish(),
+            Self::Authorized { uin, .. } => f
+                .debug_struct("Authorized")
+                .field("uin", uin)
+                .field("cookie", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+fn upgrade_https(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+fn strip_cookie_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    }
+}
+
 pub fn hash33(input: &str, seed: u32) -> u32 {
     let mut h = seed;
     for b in input.bytes() {
@@ -54,16 +100,24 @@ pub fn hash33(input: &str, seed: u32) -> u32 {
 }
 
 pub fn parse_qq_cookie(raw: &str) -> Result<QqCredentials, String> {
-    let cleaned = raw.trim().strip_prefix("Cookie:").unwrap_or(raw).trim();
+    if raw.len() > 32 * 1024 {
+        return Err("Cookie 长度超出限制 / Cookie exceeds 32 KiB limit".into());
+    }
+    let cleaned = strip_cookie_prefix(raw);
     let mut map = BTreeMap::new();
     for part in cleaned.split(';') {
         let trimmed = part.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
             let val = v.trim();
-            if !key.is_empty() && !val.is_empty() {
-                map.insert(key.to_string(), val.to_string());
+            if key.is_empty()
+                || val.is_empty()
+                || key.bytes().any(|b| !(0x20..0x7f).contains(&b))
+                || val.bytes().any(|b| !(0x20..0x7f).contains(&b))
+            {
+                continue;
             }
+            map.insert(key.to_string(), val.to_string());
         }
     }
 
@@ -90,6 +144,10 @@ pub fn parse_qq_cookie(raw: &str) -> Result<QqCredentials, String> {
         );
     }
 
+    let is_wechat = map.get("login_type").map(|s| s == "2").unwrap_or(false)
+        || music_key.starts_with("W_X_")
+        || map.contains_key("wxuin");
+
     map.entry("uin".into()).or_insert_with(|| uin.clone());
     map.entry("qqmusic_uin".into())
         .or_insert_with(|| uin.clone());
@@ -104,20 +162,54 @@ pub fn parse_qq_cookie(raw: &str) -> Result<QqCredentials, String> {
         .collect::<Vec<_>>()
         .join("; ");
 
+    reqwest::header::HeaderValue::from_str(&raw_cookie).map_err(|_| {
+        "Cookie 包含非法请求头字符 / Cookie contains invalid header bytes".to_string()
+    })?;
+
     Ok(QqCredentials {
         uin,
         music_key,
         raw_cookie,
+        is_wechat,
     })
 }
 
-fn no_redirect_client() -> Result<Client, String> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
-        .redirect(Policy::none())
-        .build()
-        .map_err(|e| format!("build QQ auth client: {e}"))
+fn no_redirect_client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(12))
+                .redirect(Policy::none())
+                .build()
+                .map_err(|e| format!("build QQ auth client: {}", e.without_url()))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn ptuicb_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"ptuiCB\('([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'")
+            .expect("valid ptuicb regex")
+    })
+}
+
+fn wx_qr_uuid_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"/connect/qrcode/([A-Za-z0-9_-]+)").expect("valid wx uuid regex"))
+}
+
+fn wx_errcode_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"wx_errcode\s*=\s*(\d+)").expect("valid wx errcode regex"))
+}
+
+fn wx_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"wx_code\s*=\s*['"]([^'"]+)['"]"#).expect("valid wx code regex"))
 }
 
 fn collect_set_cookies(
@@ -159,7 +251,7 @@ pub async fn start_qq_qr() -> Result<(String, String), String> {
         .header("Referer", "https://xui.ptlogin2.qq.com/")
         .send()
         .await
-        .map_err(|e| format!("QQ QR fetch failed: {e}"))?;
+        .map_err(|e| format!("QQ QR fetch failed: {}", e.without_url()))?;
 
     let mut cookies = BTreeMap::new();
     collect_set_cookies(resp.headers(), &mut cookies);
@@ -172,7 +264,7 @@ pub async fn start_qq_qr() -> Result<(String, String), String> {
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("QQ QR bytes failed: {e}"))?;
+        .map_err(|e| format!("QQ QR bytes failed: {}", e.without_url()))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok((format!("data:image/png;base64,{b64}"), qrsig))
 }
@@ -192,18 +284,16 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
         .header("Cookie", format!("qrsig={qrsig}"))
         .send()
         .await
-        .map_err(|e| format!("QQ QR poll failed: {e}"))?;
+        .map_err(|e| format!("QQ QR poll failed: {}", e.without_url()))?;
 
     let mut graph_cookies = BTreeMap::new();
     collect_set_cookies(resp.headers(), &mut graph_cookies);
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("QQ QR poll body failed: {e}"))?;
+        .map_err(|e| format!("QQ QR poll body failed: {}", e.without_url()))?;
 
-    let re = Regex::new(r"ptuiCB\('([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'")
-        .map_err(|e| e.to_string())?;
-    let Some(caps) = re.captures(&body) else {
+    let Some(caps) = ptuicb_regex().captures(&body) else {
         return Ok(QqQrPoll::Waiting);
     };
     let code = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -222,6 +312,16 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
         "0" => {
             let parsed =
                 Url::parse(callback_url).map_err(|e| format!("invalid QQ callback URL: {e}"))?;
+            let cb_host = parsed.host_str().unwrap_or("");
+            if parsed.scheme() != "https"
+                || !matches!(
+                    cb_host,
+                    "ptlogin2.graph.qq.com" | "ssl.ptlogin2.graph.qq.com"
+                )
+            {
+                return Err("QQ callback URL host rejected".into());
+            }
+
             let mut uin = String::new();
             let mut sigx = String::new();
             for (k, v) in parsed.query_pairs() {
@@ -231,21 +331,43 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
                     sigx = v.to_string();
                 }
             }
-            if uin.is_empty() || sigx.is_empty() {
-                return Err("QQ callback URL missing uin or ptsigx".into());
+            if uin.is_empty() || !uin.bytes().all(|b| b.is_ascii_digit()) || sigx.is_empty() {
+                return Err("QQ callback URL missing valid uin or ptsigx".into());
             }
 
-            // Step 3: check_sig -> capture p_skey
-            let sig_url = format!(
-                "https://ssl.ptlogin2.graph.qq.com/check_sig?uin={uin}&pttype=1&service=ptqrlogin&nodirect=0&ptsigx={sigx}&s_url=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptlang=2052&ptredirect=100&aid=716027609&daid=383&j_later=0&low_login_hour=0&regmaster=0&pt_login_type=3&pt_aid=0&pt_aaid=16&pt_light=0&pt_3rd_aid=100497308"
-            );
+            // Step 3: check_sig -> capture p_skey (properly URL-encoded params on validated host)
+            let sig_url = Url::parse_with_params(
+                &format!("https://{cb_host}/check_sig"),
+                &[
+                    ("uin", uin.as_str()),
+                    ("pttype", "1"),
+                    ("service", "ptqrlogin"),
+                    ("nodirect", "0"),
+                    ("ptsigx", sigx.as_str()),
+                    ("s_url", "https://graph.qq.com/oauth2.0/login_jump"),
+                    ("ptlang", "2052"),
+                    ("ptredirect", "100"),
+                    ("aid", "716027609"),
+                    ("daid", "383"),
+                    ("j_later", "0"),
+                    ("low_login_hour", "0"),
+                    ("regmaster", "0"),
+                    ("pt_login_type", "3"),
+                    ("pt_aid", "0"),
+                    ("pt_aaid", "16"),
+                    ("pt_light", "0"),
+                    ("pt_3rd_aid", "100497308"),
+                ],
+            )
+            .map_err(|e| format!("build QQ check_sig URL: {e}"))?;
+
             let sig_resp = client
-                .get(&sig_url)
+                .get(sig_url)
                 .header("User-Agent", DESKTOP_UA)
                 .header("Cookie", format_cookie_header(&graph_cookies))
                 .send()
                 .await
-                .map_err(|e| format!("QQ check_sig failed: {e}"))?;
+                .map_err(|e| format!("QQ check_sig failed: {}", e.without_url()))?;
             collect_set_cookies(sig_resp.headers(), &mut graph_cookies);
 
             let p_skey = graph_cookies
@@ -284,7 +406,7 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
                 ])
                 .send()
                 .await
-                .map_err(|e| format!("QQ OAuth authorize failed: {e}"))?;
+                .map_err(|e| format!("QQ OAuth authorize failed: {}", e.without_url()))?;
 
             let location = auth_resp
                 .headers()
@@ -293,6 +415,9 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
                 .ok_or_else(|| "QQ OAuth authorize did not return redirect Location".to_string())?;
             let loc_url =
                 Url::parse(location).map_err(|e| format!("invalid QQ OAuth redirect URL: {e}"))?;
+            if loc_url.scheme() != "https" || loc_url.host_str() != Some("y.qq.com") {
+                return Err("QQ OAuth redirect host rejected".into());
+            }
             let oauth_code = loc_url
                 .query_pairs()
                 .find(|(k, _)| k == "code")
@@ -301,7 +426,7 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
                 .ok_or_else(|| "QQ OAuth redirect missing code".to_string())?;
 
             // Step 5: Exchange code with QQ Music musicu.fcg
-            exchange_qq_oauth_code(&client, &oauth_code).await
+            exchange_qq_oauth_code(client, &oauth_code).await
         }
         _ => Ok(QqQrPoll::Waiting),
     }
@@ -329,11 +454,11 @@ async fn exchange_qq_oauth_code(client: &Client, code: &str) -> Result<QqQrPoll,
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("QQ Music token exchange failed: {e}"))?;
+        .map_err(|e| format!("QQ Music token exchange failed: {}", e.without_url()))?;
     let val: Value = resp
         .json()
         .await
-        .map_err(|e| format!("QQ Music exchange JSON error: {e}"))?;
+        .map_err(|e| format!("QQ Music exchange JSON error: {}", e.without_url()))?;
     let data = val
         .pointer("/req_0/data")
         .ok_or_else(|| "QQ Music exchange missing req_0.data".to_string())?;
@@ -349,13 +474,12 @@ pub async fn start_wx_qr(client: &Client) -> Result<(String, String), String> {
         .header("User-Agent", DESKTOP_UA)
         .send()
         .await
-        .map_err(|e| format!("WeChat QR page fetch failed: {e}"))?
+        .map_err(|e| format!("WeChat QR page fetch failed: {}", e.without_url()))?
         .text()
         .await
-        .map_err(|e| format!("WeChat QR page body failed: {e}"))?;
+        .map_err(|e| format!("WeChat QR page body failed: {}", e.without_url()))?;
 
-    let re = Regex::new(r"/connect/qrcode/([A-Za-z0-9_-]+)").map_err(|e| e.to_string())?;
-    let wx_uuid = re
+    let wx_uuid = wx_qr_uuid_regex()
         .captures(&html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -369,10 +493,10 @@ pub async fn start_wx_qr(client: &Client) -> Result<(String, String), String> {
         .header("Referer", "https://open.weixin.qq.com/")
         .send()
         .await
-        .map_err(|e| format!("WeChat QR image fetch failed: {e}"))?
+        .map_err(|e| format!("WeChat QR image fetch failed: {}", e.without_url()))?
         .bytes()
         .await
-        .map_err(|e| format!("WeChat QR image bytes failed: {e}"))?;
+        .map_err(|e| format!("WeChat QR image bytes failed: {}", e.without_url()))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&img_bytes);
     Ok((format!("data:image/jpeg;base64,{b64}"), wx_uuid))
 }
@@ -406,12 +530,11 @@ pub async fn poll_wx_qr(
                 QqQrPoll::Waiting
             });
         }
-        Err(e) => return Err(format!("WeChat QR poll failed: {e}")),
+        Err(e) => return Err(format!("WeChat QR poll failed: {}", e.without_url())),
     };
 
     let body = resp.text().await.unwrap_or_default();
-    let code_re = Regex::new(r"wx_errcode\s*=\s*(\d+)").map_err(|e| e.to_string())?;
-    let code = code_re
+    let code = wx_errcode_regex()
         .captures(&body)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())
@@ -427,9 +550,7 @@ pub async fn poll_wx_qr(
         "402" => Ok(QqQrPoll::Expired),
         "403" => Ok(QqQrPoll::Rejected("用户取消微信授权".into())),
         "405" => {
-            let wx_code_re =
-                Regex::new(r#"wx_code\s*=\s*['"]([^'"]+)['"]"#).map_err(|e| e.to_string())?;
-            let wx_code = wx_code_re
+            let wx_code = wx_code_regex()
                 .captures(&body)
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string())
@@ -467,11 +588,11 @@ async fn exchange_wx_code(client: &Client, code: &str) -> Result<QqQrPoll, Strin
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("QQ Music WeChat login exchange failed: {e}"))?;
+        .map_err(|e| format!("QQ Music WeChat login exchange failed: {}", e.without_url()))?;
     let val: Value = resp
         .json()
         .await
-        .map_err(|e| format!("QQ Music WeChat exchange JSON error: {e}"))?;
+        .map_err(|e| format!("QQ Music WeChat exchange JSON error: {}", e.without_url()))?;
     let data = val
         .pointer("/req/data")
         .ok_or_else(|| "QQ Music WeChat exchange missing req.data".to_string())?;
@@ -535,11 +656,11 @@ pub async fn fetch_profile(client: &Client, creds: &QqCredentials) -> Result<QqP
         .header("Cookie", &creds.raw_cookie)
         .send()
         .await
-        .map_err(|e| format!("QQ Music profile request failed: {e}"))?;
+        .map_err(|e| format!("QQ Music profile request failed: {}", e.without_url()))?;
     let val: Value = resp
         .json()
         .await
-        .map_err(|e| format!("QQ Music profile JSON error: {e}"))?;
+        .map_err(|e| format!("QQ Music profile JSON error: {}", e.without_url()))?;
     let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 {
         return Err("QQ 音乐登录态已失效或 Cookie 无效 / QQ Music session expired".into());
@@ -881,8 +1002,19 @@ pub async fn fetch_collection_detail(
         });
     }
 
+    let mut comm = json!({
+        "ct": 24,
+        "cv": 0,
+        "format": "json",
+        "platform": "yqq.json",
+    });
+    if let Some(c) = creds_opt {
+        comm["g_tk"] = json!(hash33(&c.music_key, 5381));
+        comm["uin"] = json!(c.uin);
+    }
+
     let body = json!({
-        "comm": { "ct": 24, "cv": 0, "format": "json", "platform": "yqq.json" },
+        "comm": comm,
         "req_0": {
             "module": "music.srfDissInfo.DissInfo",
             "method": "CgiGetDiss",
@@ -922,7 +1054,7 @@ pub async fn fetch_collection_detail(
         .and_then(|d| d.get("picurl"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .map(|s| s.replace("http://", "https://"));
+        .map(upgrade_https);
     let songs = data
         .get("songlist")
         .and_then(|v| v.as_array())
@@ -979,12 +1111,14 @@ pub async fn resolve_official_playback(
     };
 
     let guid = format!("{:010}", rand::random::<u32>() % 1_000_000_000);
+    let tme_login_type = if creds.is_wechat { 1 } else { 2 };
+    let mut saw_vip_restricted = false;
     let mut last_err = String::new();
 
     for &(prefix, ext, q, content_type) in ladder {
         let filename = match media_mid {
             Some(mm) => format!("{prefix}{mm}{ext}"),
-            None => format!("{prefix}{songmid}{songmid}{ext}"),
+            None => format!("{prefix}{songmid}{ext}"),
         };
         let body = json!({
             "comm": {
@@ -994,6 +1128,7 @@ pub async fn resolve_official_playback(
                 "qq": creds.uin,
                 "authst": creds.music_key,
                 "tmeAppID": "qqmusic",
+                "tmeLoginType": tme_login_type,
                 "format": "json",
             },
             "req_0": {
@@ -1024,12 +1159,12 @@ pub async fn resolve_official_playback(
             Ok(r) => match r.json().await {
                 Ok(v) => v,
                 Err(e) => {
-                    last_err = format!("QQ Music vkey JSON error: {e}");
+                    last_err = format!("QQ Music vkey JSON error: {}", e.without_url());
                     continue;
                 }
             },
             Err(e) => {
-                last_err = format!("QQ Music vkey request failed: {e}");
+                last_err = format!("QQ Music vkey request failed: {}", e.without_url());
                 continue;
             }
         };
@@ -1053,7 +1188,7 @@ pub async fn resolve_official_playback(
             .unwrap_or("")
             .trim();
         if result_code != 0 || purl.is_empty() {
-            last_err = format!("QQ Music vkey unavailable (result={result_code})");
+            saw_vip_restricted = true;
             continue;
         }
 
@@ -1068,11 +1203,11 @@ pub async fn resolve_official_playback(
             .unwrap_or("https://isure.stream.qqmusic.qq.com/");
 
         let full_url = if purl.starts_with("http://") || purl.starts_with("https://") {
-            purl.replace("http://", "https://")
+            upgrade_https(purl)
         } else {
             format!(
                 "{}{}",
-                sip.replace("http://", "https://").trim_end_matches('/'),
+                upgrade_https(sip).trim_end_matches('/'),
                 if purl.starts_with('/') {
                     purl.to_string()
                 } else {
@@ -1094,11 +1229,13 @@ pub async fn resolve_official_playback(
         });
     }
 
-    Err(if last_err.is_empty() {
-        "QQ 音乐官方流媒体无可用播放地址（需 VIP 或切换本地第三方源模式）".into()
+    if saw_vip_restricted {
+        Err("QQ 音乐官方流媒体无可用播放地址（需绿钻 VIP 或切换本地第三方源模式）".into())
+    } else if last_err.is_empty() {
+        Err("QQ 音乐官方流媒体无可用播放地址".into())
     } else {
-        last_err
-    })
+        Err(last_err)
+    }
 }
 
 fn parse_tx_song(item: &Value) -> Option<Track> {

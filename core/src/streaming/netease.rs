@@ -23,7 +23,7 @@ pub struct NeteaseProfile {
     pub vip_label: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum NeteaseQrPoll {
     Waiting,
     Scanned,
@@ -32,32 +32,78 @@ pub enum NeteaseQrPoll {
     Authorized { cookie: String },
 }
 
+impl std::fmt::Debug for NeteaseQrPoll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Waiting => write!(f, "Waiting"),
+            Self::Scanned => write!(f, "Scanned"),
+            Self::Expired => write!(f, "Expired"),
+            Self::Rejected(m) => f.debug_tuple("Rejected").field(m).finish(),
+            Self::Authorized { .. } => write!(f, "Authorized {{ cookie: [REDACTED] }}"),
+        }
+    }
+}
+
+const COOKIE_ATTR_NAMES: &[&str] = &[
+    "path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority",
+];
+
+fn upgrade_https(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+fn strip_cookie_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    }
+}
+
 pub fn parse_cookie_map(raw: &str) -> BTreeMap<String, String> {
-    let cleaned = raw.trim().strip_prefix("Cookie:").unwrap_or(raw).trim();
+    let cleaned = strip_cookie_prefix(raw);
     let mut map = BTreeMap::new();
     for part in cleaned.split(';') {
         let trimmed = part.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
             let key = k.trim();
             let val = v.trim();
-            if !key.is_empty() && !val.is_empty() {
-                map.insert(key.to_string(), val.to_string());
+            if key.is_empty()
+                || val.is_empty()
+                || COOKIE_ATTR_NAMES.contains(&key.to_ascii_lowercase().as_str())
+                || key.bytes().any(|b| !(0x20..0x7f).contains(&b))
+                || val.bytes().any(|b| !(0x20..0x7f).contains(&b))
+            {
+                continue;
             }
+            map.insert(key.to_string(), val.to_string());
         }
     }
     map
 }
 
 pub fn normalize_cookie(raw: &str) -> Result<String, String> {
+    if raw.len() > 32 * 1024 {
+        return Err("Cookie 长度超出限制 / Cookie exceeds 32 KiB limit".into());
+    }
     let map = parse_cookie_map(raw);
     if !map.contains_key("MUSIC_U") {
         return Err("网易云 Cookie 缺少 MUSIC_U 字段 / Missing MUSIC_U in NetEase cookie".into());
     }
-    Ok(map
+    let joined = map
         .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
-        .join("; "))
+        .join("; ");
+    reqwest::header::HeaderValue::from_str(&joined).map_err(|_| {
+        "Cookie 包含非法请求头字符 / Cookie contains invalid header bytes".to_string()
+    })?;
+    Ok(joined)
 }
 
 fn generate_device_id() -> String {
@@ -131,14 +177,14 @@ async fn eapi_post(
         .form(&[("params", params)])
         .send()
         .await
-        .map_err(|e| format!("NetEase request failed: {e}"))?;
+        .map_err(|e| format!("NetEase request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("NetEase HTTP {}", resp.status().as_u16()));
     }
     resp.json::<Value>()
         .await
-        .map_err(|e| format!("NetEase JSON parse error: {e}"))
+        .map_err(|e| format!("NetEase JSON parse error: {}", e.without_url()))
 }
 
 pub async fn start_qr_login(client: &Client) -> Result<(String, String, String), String> {
@@ -150,11 +196,11 @@ pub async fn start_qr_login(client: &Client) -> Result<(String, String, String),
         .form(&[("type", "1")])
         .send()
         .await
-        .map_err(|e| format!("NetEase QR unikey error: {e}"))?;
+        .map_err(|e| format!("NetEase QR unikey error: {}", e.without_url()))?;
     let val: Value = resp
         .json()
         .await
-        .map_err(|e| format!("NetEase QR unikey JSON error: {e}"))?;
+        .map_err(|e| format!("NetEase QR unikey JSON error: {}", e.without_url()))?;
     let unikey = val
         .get("unikey")
         .and_then(|v| v.as_str())
@@ -181,7 +227,7 @@ pub async fn poll_qr_login(client: &Client, unikey: &str) -> Result<NeteaseQrPol
         .form(&[("key", unikey), ("type", "1")])
         .send()
         .await
-        .map_err(|e| format!("NetEase QR poll failed: {e}"))?;
+        .map_err(|e| format!("NetEase QR poll failed: {}", e.without_url()))?;
 
     let mut cookie_map = BTreeMap::new();
     for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
@@ -506,10 +552,10 @@ pub async fn resolve_official_playback(
     track: &Track,
     preferred_quality: Quality,
 ) -> Result<OfficialAudio, String> {
-    let song_id = track.song_id.as_deref().unwrap_or(&track.songmid).trim();
-    if song_id.is_empty() {
-        return Err("missing NetEase song id".into());
-    }
+    let song_id_str = track.song_id.as_deref().unwrap_or(&track.songmid).trim();
+    let song_id_num: i64 = song_id_str
+        .parse()
+        .map_err(|_| "invalid NetEase song id".to_string())?;
 
     let levels: &[(&str, Quality)] = match preferred_quality {
         Quality::Flac24Bit => &[
@@ -535,7 +581,7 @@ pub async fn resolve_official_playback(
             client,
             "/api/song/enhance/player/url/v1",
             json!({
-                "ids": format!("[{song_id}]"),
+                "ids": format!("[{song_id_num}]"),
                 "level": level,
                 "encodeType": "flac",
             }),
@@ -560,7 +606,7 @@ pub async fn resolve_official_playback(
             continue;
         };
 
-        if is_trial_entry(entry) {
+        if is_trial_entry(entry, track.duration_secs) {
             saw_trial = true;
             last_err = "NetEase returned 30s VIP trial clip".into();
             continue;
@@ -600,7 +646,7 @@ pub async fn resolve_official_playback(
         headers.insert("User-Agent".into(), DESKTOP_UA.into());
 
         return Ok(OfficialAudio {
-            url: raw_url.replace("http://", "https://"),
+            url: upgrade_https(raw_url),
             quality: actual_q,
             content_type,
             headers,
@@ -617,24 +663,22 @@ pub async fn resolve_official_playback(
     }
 }
 
-pub fn is_trial_entry(entry: &Value) -> bool {
+pub fn is_trial_entry(entry: &Value, expected_duration_secs: f64) -> bool {
     if let Some(fti) = entry.get("freeTrialInfo") {
         if fti.is_object() && !fti.as_object().map(|m| m.is_empty()).unwrap_or(true) {
             return true;
         }
     }
     if let Some(ftp) = entry.get("freeTrialPrivilege") {
-        if ftp
-            .get("resConsumable")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || ftp
-                .get("userConsumable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            || ftp.get("listenType").and_then(|v| v.as_i64()).unwrap_or(0) > 0
-        {
+        if ftp.get("listenType").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
             return true;
+        }
+    }
+    if expected_duration_secs > 60.0 {
+        if let Some(ms) = entry.get("time").and_then(|v| v.as_u64()) {
+            if ms > 0 && ms <= 35_000 {
+                return true;
+            }
         }
     }
     false
@@ -826,25 +870,41 @@ mod tests {
     #[test]
     fn normalizes_cookie_and_requires_music_u() {
         assert!(normalize_cookie("__csrf=abc").is_err());
-        let ok = normalize_cookie("Cookie: __csrf=xyz; MUSIC_U=deadbeef; NMTID=123").unwrap();
+        let ok =
+            normalize_cookie("cookie: __csrf=xyz; MUSIC_U=deadbeef; Path=/; NMTID=123").unwrap();
         assert!(ok.contains("MUSIC_U=deadbeef"));
         assert!(ok.contains("__csrf=xyz"));
+        assert!(!ok.contains("Path="));
     }
 
     #[test]
-    fn detects_vip_trial_entries() {
-        assert!(is_trial_entry(&json!({
-            "url": "https://example.com/clip.mp3",
-            "freeTrialInfo": { "start": 0, "end": 30 }
-        })));
-        assert!(is_trial_entry(&json!({
-            "url": "https://example.com/clip.mp3",
-            "freeTrialPrivilege": { "resConsumable": true, "userConsumable": false }
-        })));
-        assert!(!is_trial_entry(&json!({
-            "url": "https://example.com/full.flac",
-            "freeTrialInfo": null,
-            "freeTrialPrivilege": { "resConsumable": false, "userConsumable": false, "listenType": 0 }
-        })));
+    fn detects_vip_trial_entries_without_blocking_vip_full_streams() {
+        // Explicit freeTrialInfo -> trial
+        assert!(is_trial_entry(
+            &json!({
+                "url": "https://example.com/clip.mp3",
+                "freeTrialInfo": { "start": 0, "end": 30 }
+            }),
+            240.0
+        ));
+        // 30s clip on a 4-minute track -> trial
+        assert!(is_trial_entry(
+            &json!({
+                "url": "https://example.com/clip.mp3",
+                "freeTrialInfo": null,
+                "time": 30000
+            }),
+            240.0
+        ));
+        // Black Vinyl VIP receiving full track has resConsumable=true & freeTrialInfo=null -> MUST allow!
+        assert!(!is_trial_entry(
+            &json!({
+                "url": "https://example.com/full.flac",
+                "freeTrialInfo": null,
+                "time": 240000,
+                "freeTrialPrivilege": { "resConsumable": true, "userConsumable": false, "listenType": 0 }
+            }),
+            240.0
+        ));
     }
 }

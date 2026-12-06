@@ -516,3 +516,19 @@ export function formatBytes(bytes: number): string {
   if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${bytes} B`;
 }
+
+export function safeQrDataUrl(url?: string | null): string | null {
+  if (!url) return null;
+  return /^data:image\/(png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(url) ? url : null;
+}
+
+export function safeRemoteImageUrl(url?: string | null): string | null {
+  if (!url) return null;
+  if (url.startsWith('/api/local/cover/')) return url;
+  return /^https?:\/\/.+/.test(url) ? url : null;
+}
+
+export function canDownloadTrack(track: Track, mode: AppMode): boolean {
+  return mode === 'local' && track.source !== 'ytm' && track.source !== 'local';
+}
+

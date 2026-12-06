@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, KeyRound, Loader2, QrCode, RefreshCw, X } from 'lucide-react';
 import {
   api,
+  safeQrDataUrl,
   type QrLoginSession,
   type StreamingAccountStatus,
   type StreamingPlatform,
@@ -13,7 +14,7 @@ interface StreamingLoginModalProps {
   platform: StreamingPlatform;
   liquidGlassEnabled: boolean;
   onClose: () => void;
-  onSuccess: (account: StreamingAccountStatus) => void;
+  onSuccess: (account: StreamingAccountStatus, method: 'qr' | 'cookie') => void;
   onLoginCookie: (
     platform: StreamingPlatform,
     cookie: string,
@@ -56,6 +57,17 @@ export function StreamingLoginModal({
   const [cookieError, setCookieError] = useState<string | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  // Keep callback refs fresh without restarting the QR polling effect on parent re-renders
+  const onSuccessRef = useRef(onSuccess);
+  const onCloseRef = useRef(onClose);
+  const tRef = useRef(t);
+  useEffect(() => {
+    onSuccessRef.current = onSuccess;
+    onCloseRef.current = onClose;
+    tRef.current = t;
+  }, [onSuccess, onClose, t]);
 
   const clearPoll = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -77,16 +89,17 @@ export function StreamingLoginModal({
       .startStreamingQr(platform, channel)
       .then((session) => {
         if (cancelled) return;
+        const tr = tRef.current;
         setQrState({
           key: activeQrKey,
           session,
           status: 'waiting',
           message:
             platform === 'wy'
-              ? t('streaming.qrWaitingWy')
+              ? tr('streaming.qrWaitingWy')
               : authTab === 'wechat_qr'
-                ? t('streaming.qrWaitingWx')
-                : t('streaming.qrWaitingQq'),
+                ? tr('streaming.qrWaitingWx')
+                : tr('streaming.qrWaitingQq'),
         });
 
         const pollOnce = () => {
@@ -95,9 +108,19 @@ export function StreamingLoginModal({
             .pollStreamingQr(session.sessionId)
             .then((res) => {
               if (cancelled) return;
-              if (res.status === 'authorized' && res.account) {
+              const trNow = tRef.current;
+              if (res.status === 'authorized') {
                 clearPoll();
-                onSuccess(res.account);
+                if (res.account) {
+                  onSuccessRef.current(res.account, 'qr');
+                } else {
+                  setQrState({
+                    key: activeQrKey,
+                    session,
+                    status: 'error',
+                    message: trNow('streaming.qrExpired'),
+                  });
+                }
                 return;
               }
               if (res.status === 'expired') {
@@ -105,7 +128,7 @@ export function StreamingLoginModal({
                   key: activeQrKey,
                   session,
                   status: 'expired',
-                  message: res.message || t('streaming.qrExpired'),
+                  message: trNow('streaming.qrExpired'),
                 });
                 return;
               }
@@ -114,7 +137,7 @@ export function StreamingLoginModal({
                   key: activeQrKey,
                   session,
                   status: 'error',
-                  message: res.message || t('streaming.qrExpired'),
+                  message: res.message || trNow('streaming.qrExpired'),
                 });
                 return;
               }
@@ -123,7 +146,7 @@ export function StreamingLoginModal({
                   key: activeQrKey,
                   session,
                   status: 'scanned',
-                  message: res.message || t('streaming.qrScanned'),
+                  message: trNow('streaming.qrScanned'),
                 });
               }
               pollTimerRef.current = window.setTimeout(pollOnce, 2200);
@@ -155,21 +178,41 @@ export function StreamingLoginModal({
       cancelled = true;
       clearPoll();
     };
-  }, [activeQrKey, authTab, clearPoll, onSuccess, platform, t]);
+  }, [activeQrKey, authTab, clearPoll, platform]);
+
+  // Focus dialog on mount, restore previous focus on unmount, and isolate Escape/Space shortcuts
+  useEffect(() => {
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+
+    const onKeyDownCapture = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (e.code === 'Space') {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'BUTTON') {
+          e.stopPropagation();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDownCapture, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDownCapture, true);
+      previouslyFocused?.focus?.();
+    };
+  }, []);
 
   const currentQr = activeQrKey && qrState?.key === activeQrKey ? qrState : null;
   const qrSession = currentQr?.session ?? null;
+  const safeQrSrc = safeQrDataUrl(qrSession?.qrImageDataUrl);
   const qrStatus: 'loading' | 'waiting' | 'scanned' | 'expired' | 'error' =
     currentQr?.status ?? 'loading';
   const qrMessage = currentQr?.message ?? t('streaming.qrLoading');
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
 
   const handleCookieSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -184,7 +227,7 @@ export function StreamingLoginModal({
         platform === 'ytm' ? visitorData.trim() || undefined : undefined,
         platform === 'ytm' ? dataSyncId.trim() || undefined : undefined,
       );
-      onSuccess(account);
+      onSuccessRef.current(account, 'cookie');
     } catch (err) {
       setCookieError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -217,10 +260,12 @@ export function StreamingLoginModal({
 
   return (
     <div
+      ref={dialogRef}
       className="streaming-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={t('streaming.modalTitle', { platform: platformName })}
+      tabIndex={-1}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -229,6 +274,7 @@ export function StreamingLoginModal({
       <LiquidGlassSurface
         enabled={liquidGlassEnabled}
         variant="card"
+        interactive={false}
         className="streaming-modal-card"
       >
         <div className="streaming-modal-head">
@@ -240,7 +286,7 @@ export function StreamingLoginModal({
             type="button"
             className="icon-btn"
             onClick={onClose}
-            aria-label={t('collection.back')}
+            aria-label={t('common.close')}
           >
             <X size={17} strokeWidth={2} />
           </button>
@@ -273,9 +319,9 @@ export function StreamingLoginModal({
             <div className="streaming-qr-frame">
               {qrStatus === 'loading' ? (
                 <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
-              ) : qrSession?.qrImageDataUrl ? (
+              ) : safeQrSrc ? (
                 <img
-                  src={qrSession.qrImageDataUrl}
+                  src={safeQrSrc}
                   alt={platformName}
                   className={
                     qrStatus === 'expired' || qrStatus === 'error'
@@ -304,6 +350,7 @@ export function StreamingLoginModal({
             <button
               type="button"
               className="btn-secondary"
+              disabled={qrStatus === 'loading'}
               onClick={() => setQrReloadSeq((n) => n + 1)}
             >
               <RefreshCw size={14} strokeWidth={1.9} />
@@ -364,7 +411,7 @@ export function StreamingLoginModal({
 
             <div className="streaming-modal-actions">
               <button type="button" className="btn-ghost" onClick={onClose}>
-                {t('search.clearSelection')}
+                {t('common.cancel')}
               </button>
               <button
                 type="submit"

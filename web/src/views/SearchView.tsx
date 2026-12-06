@@ -198,7 +198,7 @@ export function SearchView({
         </div>
       </div>
 
-      {selectedTracks.length > 0 && (
+      {!isStreamingMode && selectedTracks.length > 0 && (
         <div className="batch-bar" data-testid="batch-bar">
           <span className="tabular" style={{ fontSize: 13, fontWeight: 600 }}>
             {t('search.selectedCount', { n: selectedTracks.length })}
@@ -247,30 +247,38 @@ export function SearchView({
             const isSaved = savedIds.has(track.id);
             const isPlaying = currentTrackId === track.id;
             const best = bestQuality(track);
+            const allowDownload = !isStreamingMode && track.source !== 'ytm' && track.source !== 'local';
 
             return (
               <div
                 key={track.id}
                 role="listitem"
-                className={`track-row${isPlaying ? ' playing' : ''}`}
+                className={`track-row${isStreamingMode ? ' no-check' : ''}${isPlaying ? ' playing' : ''}`}
                 onDoubleClick={() => onPlay(track, results)}
                 data-testid="track-row"
               >
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={isSelected}
-                  aria-label={track.name}
-                  className={`track-check${isSelected ? ' checked' : ''}`}
-                  onClick={() => toggleSelect(track.id)}
-                  data-testid="track-check"
-                >
-                  {isSelected && <Check size={12} strokeWidth={3} />}
-                </button>
+                {!isStreamingMode && (
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={isSelected}
+                    aria-label={track.name}
+                    className={`track-check${isSelected ? ' checked' : ''}`}
+                    onClick={() => toggleSelect(track.id)}
+                    data-testid="track-check"
+                  >
+                    {isSelected && <Check size={12} strokeWidth={3} />}
+                  </button>
+                )}
 
                 <div className="track-cover">
                   {track.picUrl ? (
-                    <img src={track.picUrl} alt={track.name} loading="lazy" />
+                    <img
+                      src={track.picUrl}
+                      alt={track.name}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                    />
                   ) : (
                     <Music size={18} strokeWidth={1.6} />
                   )}
@@ -311,16 +319,18 @@ export function SearchView({
                   >
                     <Play size={15} strokeWidth={1.9} />
                   </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => onDownload(track)}
-                    title={t('track.download')}
-                    aria-label={t('track.download')}
-                    data-testid="track-download-btn"
-                  >
-                    <Download size={15} strokeWidth={1.75} />
-                  </button>
+                  {allowDownload && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onDownload(track)}
+                      title={t('track.download')}
+                      aria-label={t('track.download')}
+                      data-testid="track-download-btn"
+                    >
+                      <Download size={15} strokeWidth={1.75} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={`icon-btn${isSaved ? ' active' : ''}`}

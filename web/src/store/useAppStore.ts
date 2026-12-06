@@ -248,7 +248,7 @@ export function useAppStore() {
         setSettings(mergedSettings);
         applyThemeToDom(mergedSettings.appearance);
         if (mergedSettings.appMode === 'streaming') {
-          setTab('library');
+          setTab((cur) => (cur === 'search' ? 'library' : cur));
         }
         setSaved(data.saved);
         setDownloads(data.downloads);
@@ -310,7 +310,9 @@ export function useAppStore() {
             setSettings(merged);
             applyThemeToDom(merged.appearance);
             setTab((cur) => {
-              if (merged.appMode === 'streaming' && cur === 'local') return 'library';
+              if (merged.appMode === 'streaming' && (cur === 'local' || cur === 'downloads')) {
+                return 'library';
+              }
               if (
                 merged.appMode === 'local' &&
                 (cur === 'library' || cur === 'discover' || cur === 'rankings')
@@ -602,7 +604,7 @@ export function useAppStore() {
       const ok = await updateSettings({ appMode: mode }, false);
       if (!ok) return;
       if (mode === 'streaming') {
-        if (tab === 'local' || tab === 'search') setTab('library');
+        if (tab === 'local' || tab === 'search' || tab === 'downloads') setTab('library');
         pushToast(t('mode.switchedToStreaming'));
       } else {
         if (tab === 'library' || tab === 'discover' || tab === 'rankings') setTab('search');
@@ -621,14 +623,9 @@ export function useAppStore() {
     ): Promise<StreamingAccountStatus> => {
       const res = await api.loginStreamingCookie(platform, cookie, visitorData, dataSyncId);
       setStreamingAccounts(res.accounts);
-      pushToast(
-        t('streaming.loginSuccess', {
-          platform: t(`streaming.platform.${platform}` as TranslationKey),
-        }),
-      );
       return res.account;
     },
-    [pushToast, t],
+    [],
   );
 
   const logoutStreamingAccount = useCallback(

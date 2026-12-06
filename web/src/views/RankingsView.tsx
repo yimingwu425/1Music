@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Loader2, Music } from 'lucide-react';
-import { api, type CollectionSummary, type StreamingPlatform } from '../api/client';
+import {
+  api,
+  safeRemoteImageUrl,
+  type CollectionSummary,
+  type StreamingPlatform,
+} from '../api/client';
 import type { TranslationKey } from '../i18n';
 import { LiquidGlassSurface } from '../components/LiquidGlass';
 import { useSharedArtwork } from '../motion/sharedArtworkStore';
@@ -83,13 +88,23 @@ export function RankingsView({
         </div>
       </div>
 
-      {loading && rankings.length === 0 ? (
-        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+      {loading ? (
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+        >
           <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
           <p>{t('discover.loading')}</p>
         </LiquidGlassSurface>
-      ) : failed && rankings.length === 0 ? (
-        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+      ) : failed || rankings.length === 0 ? (
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+        >
           <p>{t('discover.empty')}</p>
           <button
             type="button"
@@ -104,6 +119,7 @@ export function RankingsView({
           {rankings.map((item) => {
             const sharedKey = `rankings-${item.source}-${item.id}`;
             const hidden = hiddenKeys.has(sharedKey);
+            const safeCover = safeRemoteImageUrl(item.coverUrl);
             return (
               <button
                 key={sharedKey}
@@ -117,8 +133,13 @@ export function RankingsView({
                     className="collection-card-art"
                     style={{ opacity: hidden ? 0 : 1 }}
                   >
-                    {item.coverUrl ? (
-                      <img src={item.coverUrl} alt={item.title} loading="lazy" />
+                    {safeCover ? (
+                      <img
+                        src={safeCover}
+                        alt={item.title}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                      />
                     ) : (
                       <div className="collection-card-placeholder">
                         <Music size={30} strokeWidth={1.4} />

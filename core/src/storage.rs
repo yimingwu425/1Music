@@ -19,7 +19,7 @@ pub struct StoredPluginRecord {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StoredStreamingAccount {
     pub platform: StreamingPlatform,
     pub cookie: String,
@@ -30,6 +30,18 @@ pub struct StoredStreamingAccount {
     pub extra_label: String,
     pub login_method: String,
     pub updated_at: i64,
+}
+
+impl std::fmt::Debug for StoredStreamingAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredStreamingAccount")
+            .field("platform", &self.platform)
+            .field("cookie", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("nickname", &self.nickname)
+            .field("login_method", &self.login_method)
+            .finish()
+    }
 }
 
 impl StoredStreamingAccount {
@@ -167,7 +179,18 @@ impl Storage {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            if let Some(parent) = db_path.parent() {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
             let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = db_path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = std::fs::set_permissions(
+                    PathBuf::from(sidecar),
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
         }
         Ok(Self {
             conn: Mutex::new(conn),
