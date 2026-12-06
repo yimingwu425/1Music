@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Loader2, Music } from 'lucide-react';
-import { api, type CollectionSummary } from '../api/client';
+import { api, type CollectionSummary, type StreamingPlatform } from '../api/client';
 import type { TranslationKey } from '../i18n';
 import { LiquidGlassSurface } from '../components/LiquidGlass';
 import { useSharedArtwork } from '../motion/sharedArtworkStore';
@@ -11,42 +11,52 @@ interface RankingsViewProps {
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
-let cachedRankings: CollectionSummary[] | null = null;
+const STREAMING_FILTERS: Array<StreamingPlatform | 'all'> = ['all', 'wy', 'tx', 'ytm'];
+const cachedRankingsByPlatform = new Map<string, CollectionSummary[]>();
 
 export function RankingsView({
   liquidGlassEnabled,
   onOpenCollection,
   t,
 }: RankingsViewProps) {
-  const [rankings, setRankings] = useState<CollectionSummary[]>(() => cachedRankings ?? []);
-  const [loading, setLoading] = useState(!cachedRankings);
-  const [failed, setFailed] = useState(false);
+  const [platform, setPlatform] = useState<StreamingPlatform | 'all'>('all');
   const [reloadSeq, setReloadSeq] = useState(0);
+  const requestKey = `${platform}:${reloadSeq}`;
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    rankings: CollectionSummary[];
+    failed: boolean;
+  } | null>(() => {
+    const cached = cachedRankingsByPlatform.get('all');
+    return cached ? { key: 'all:0', rankings: cached, failed: false } : null;
+  });
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
 
   useEffect(() => {
     let cancelled = false;
     api
-      .streamingRankings()
+      .streamingRankings(platform)
       .then((res) => {
         if (!cancelled) {
-          cachedRankings = res.rankings;
-          setRankings(res.rankings);
-          setFailed(false);
+          cachedRankingsByPlatform.set(platform, res.rankings);
+          setLoaded({ key: requestKey, rankings: res.rankings, failed: false });
         }
       })
       .catch(() => {
-        if (!cancelled && !cachedRankings) {
-          setFailed(true);
+        if (!cancelled) {
+          const fallback = cachedRankingsByPlatform.get(platform) ?? null;
+          setLoaded({ key: requestKey, rankings: fallback ?? [], failed: !fallback });
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [reloadSeq]);
+  }, [platform, requestKey]);
+
+  const cachedForPlatform = cachedRankingsByPlatform.get(platform) ?? null;
+  const rankings = loaded?.key === requestKey ? loaded.rankings : cachedForPlatform ?? [];
+  const loading = loaded?.key !== requestKey && rankings.length === 0;
+  const failed = loaded?.key === requestKey ? loaded.failed : false;
 
   return (
     <section aria-label={t('rankings.title')} data-testid="rankings-view">
@@ -54,6 +64,22 @@ export function RankingsView({
         <div>
           <h1 className="page-title">{t('rankings.title')}</h1>
           <p className="page-subtitle">{t('rankings.subtitle')}</p>
+        </div>
+        <div className="pill-group" role="tablist" aria-label={t('rankings.title')}>
+          {STREAMING_FILTERS.map((p) => (
+            <button
+              key={p}
+              type="button"
+              role="tab"
+              aria-selected={platform === p}
+              className={`filter-pill${platform === p ? ' active' : ''}`}
+              onClick={() => setPlatform(p)}
+            >
+              {p === 'all'
+                ? t('search.allPlatforms')
+                : t(`search.platform.${p}` as TranslationKey)}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -68,11 +94,7 @@ export function RankingsView({
           <button
             type="button"
             className="btn-secondary"
-            onClick={() => {
-              setLoading(true);
-              setFailed(false);
-              setReloadSeq((n) => n + 1);
-            }}
+            onClick={() => setReloadSeq((n) => n + 1)}
           >
             {t('player.retry')}
           </button>

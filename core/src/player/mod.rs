@@ -11,6 +11,7 @@ use crate::plugins::PluginManager;
 use crate::resolvers::ResolverManager;
 use crate::sources::SourceManager;
 use crate::storage::Storage;
+use crate::streaming::StreamingManager;
 use crate::sync_util::RwLockExt;
 use reqwest::Client;
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ pub struct PlayerManager {
     resolvers: Arc<ResolverManager>,
     plugins: Arc<PluginManager>,
     local_library: Arc<LocalLibrary>,
+    streaming: Arc<StreamingManager>,
     proxy: Arc<StreamProxy>,
     events: broadcast::Sender<ServerEvent>,
     state: RwLock<PlayerSnapshot>,
@@ -43,6 +45,7 @@ impl PlayerManager {
         resolvers: Arc<ResolverManager>,
         plugins: Arc<PluginManager>,
         local_library: Arc<LocalLibrary>,
+        streaming: Arc<StreamingManager>,
         proxy: Arc<StreamProxy>,
         events: broadcast::Sender<ServerEvent>,
     ) -> Arc<Self> {
@@ -53,6 +56,7 @@ impl PlayerManager {
             resolvers,
             plugins,
             local_library,
+            streaming,
             proxy,
             events,
             state: RwLock::new(PlayerSnapshot::default()),
@@ -140,6 +144,14 @@ impl PlayerManager {
                     None,
                 ),
                 Platform::Plugin => (lyric_self.plugins.fetch_lyrics(&lyric_track).await, None),
+                Platform::Wy => (
+                    lyric_self
+                        .streaming
+                        .fetch_official_lyrics(&lyric_track)
+                        .await,
+                    None,
+                ),
+                Platform::Ytm => (LyricBundle::default(), None),
                 _ => tokio::join!(
                     platforms::fetch_lyric(&lyric_self.client, &lyric_track),
                     platforms::fetch_pic(&lyric_self.client, &lyric_track)
@@ -319,7 +331,91 @@ impl PlayerManager {
             }
         }
 
-        // Stage 2: MeloX third-party fallback chain (runs BEFORE LX unless membership_only is enabled)
+        // Stage 1b: Streaming Mode official direct playback (NetEase / QQ Music / YouTube Music)
+        // YouTube Music (`Platform::Ytm`) always uses official InnerTube playback regardless of mode.
+        let use_official_streaming = track.source == Platform::Ytm
+            || (settings.app_mode == AppMode::Streaming
+                && matches!(track.source, Platform::Wy | Platform::Tx));
+        if use_official_streaming {
+            let platform_label = match track.source {
+                Platform::Wy => "网易云音乐官方直连",
+                Platform::Tx => "QQ 音乐官方直连",
+                Platform::Ytm => "YouTube Music 官方直连",
+                _ => "Official Streaming",
+            };
+            self.update_resolving_label(seq, platform_label);
+            match self
+                .streaming
+                .resolve_official_playback(&track, quality)
+                .await
+            {
+                Ok(audio) => {
+                    if self.play_seq.load(Ordering::SeqCst) != seq {
+                        return self.snapshot();
+                    }
+                    let token = self.proxy.register_with_headers(
+                        audio.url,
+                        audio.content_type,
+                        None,
+                        audio.headers,
+                        true,
+                    );
+                    {
+                        let mut st = self.state.write_or_recover();
+                        st.status = PlayStatus::Playing;
+                        st.resolving_source = None;
+                        st.resolved_source_name = Some(audio.source_label);
+                        st.resolved_quality = Some(audio.quality);
+                        st.stream_url = Some(format!("/api/stream/{token}"));
+                        st.failure = None;
+                    }
+                    self.broadcast_state();
+                    return self.snapshot();
+                }
+                Err(err) => {
+                    // For Wy/Tx in Streaming Mode, only fall back to third-party resolvers if user explicitly opted in
+                    if track.source != Platform::Ytm && settings.third_party_resolvers_enabled {
+                        if let Some(snap) =
+                            self.try_third_party_resolvers(&track, quality, seq).await
+                        {
+                            return snap;
+                        }
+                    }
+                    if self.play_seq.load(Ordering::SeqCst) != seq {
+                        return self.snapshot();
+                    }
+                    let failure_code = if err.contains("试听") || err.contains("VIP") {
+                        FailureCode::PreviewOnlyRejected
+                    } else {
+                        FailureCode::AllSourcesFailed
+                    };
+                    {
+                        let mut st = self.state.write_or_recover();
+                        st.status = PlayStatus::Failed;
+                        st.resolving_source = None;
+                        st.stream_url = None;
+                        st.failure = Some(PlaybackFailure {
+                            code: failure_code,
+                            summary: format!("官方直连播放失败：{err}"),
+                            summary_en: format!("Official streaming playback failed: {err}"),
+                            attempts: vec![AttemptTrace {
+                                source_name: platform_label.into(),
+                                platform: track.source,
+                                quality,
+                                failure_kind: failure_code,
+                                http_status: None,
+                                detail: err,
+                            }],
+                            actions: vec!["retry".into()],
+                        });
+                    }
+                    self.broadcast_state();
+                    return self.snapshot();
+                }
+            }
+        }
+
+        // Stage 2 (Local / Third-Party Source Mode): MeloX third-party fallback chain (runs BEFORE LX unless membership_only is enabled)
         if !settings.third_party_membership_only {
             if let Some(snap) = self.try_third_party_resolvers(&track, quality, seq).await {
                 return snap;

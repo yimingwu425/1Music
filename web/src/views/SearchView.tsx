@@ -9,7 +9,8 @@ import {
 } from '../api/client';
 import type { TranslationKey } from '../i18n';
 
-const BASE_PLATFORMS: Array<Platform | 'all'> = ['all', 'kw', 'kg', 'tx', 'wy', 'mg'];
+const LOCAL_PLATFORMS: Array<Platform | 'all'> = ['all', 'kw', 'kg', 'tx', 'wy', 'mg'];
+const STREAMING_PLATFORMS: Array<Platform | 'all'> = ['all', 'wy', 'tx', 'ytm'];
 
 export interface SearchViewProps {
   query: string;
@@ -54,10 +55,10 @@ export function SearchView({
   onToggleSave,
   t,
 }: SearchViewProps) {
-  const PLATFORMS = useMemo(
-    () => (hasPlugins ? [...BASE_PLATFORMS, 'plugin' as const] : BASE_PLATFORMS),
-    [hasPlugins],
-  );
+  const PLATFORMS = useMemo(() => {
+    if (isStreamingMode) return STREAMING_PLATFORMS;
+    return hasPlugins ? [...LOCAL_PLATFORMS, 'plugin' as const] : LOCAL_PLATFORMS;
+  }, [hasPlugins, isStreamingMode]);
   const internalRef = useRef<HTMLInputElement>(null);
   const inputRef = externalRef ?? internalRef;
   const [selection, setSelection] = useState<{ results: Track[]; ids: Set<string> }>(() => ({

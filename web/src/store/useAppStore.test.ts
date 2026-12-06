@@ -453,23 +453,79 @@ describe('useAppStore', () => {
       plugins: [mockPlugin],
     });
 
+    vi.spyOn(api, 'loginStreamingCookie').mockResolvedValue({
+      ok: true,
+      account: {
+        platform: 'wy',
+        loggedIn: true,
+        userId: '12345',
+        nickname: '网易测试号',
+        avatarUrl: 'https://img.example.test/av.jpg',
+        extraLabel: '黑胶 VIP',
+        loginMethod: 'cookie',
+        updatedAt: 2000,
+      },
+      accounts: [
+        {
+          platform: 'wy',
+          loggedIn: true,
+          userId: '12345',
+          nickname: '网易测试号',
+          avatarUrl: 'https://img.example.test/av.jpg',
+          extraLabel: '黑胶 VIP',
+          loginMethod: 'cookie',
+          updatedAt: 2000,
+        },
+      ],
+    });
+    vi.spyOn(api, 'logoutStreamingAccount').mockResolvedValue({
+      ok: true,
+      accounts: [
+        {
+          platform: 'wy',
+          loggedIn: false,
+          userId: '',
+          nickname: '',
+          avatarUrl: null,
+          extraLabel: '',
+          loginMethod: '',
+          updatedAt: 0,
+        },
+      ],
+    });
+
     const { result } = renderHook(() => useAppStore());
     await waitFor(() => expect(result.current.sources.state).toBe('ready'));
 
-    // Switching to streaming mode updates settings and navigates to discover tab
+    // Switching to streaming mode updates settings and navigates to My Streaming Library tab
     await act(async () => {
       await result.current.switchAppMode('streaming');
     });
     expect(api.updateSettings).toHaveBeenCalledWith({ appMode: 'streaming' });
     expect(result.current.settings.appMode).toBe('streaming');
-    expect(result.current.tab).toBe('discover');
+    expect(result.current.tab).toBe('library');
 
-    // Switching back to local mode navigates from streaming-only tab to local library
+    // Logging into official NetEase account updates streamingAccounts state
+    await act(async () => {
+      await result.current.loginStreamingCookie('wy', 'MUSIC_U=testtoken');
+    });
+    expect(api.loginStreamingCookie).toHaveBeenCalledWith('wy', 'MUSIC_U=testtoken', undefined, undefined);
+    expect(result.current.streamingAccounts[0].loggedIn).toBe(true);
+    expect(result.current.streamingAccounts[0].nickname).toBe('网易测试号');
+
+    // Logging out clears streaming account status
+    await act(async () => {
+      await result.current.logoutStreamingAccount('wy');
+    });
+    expect(api.logoutStreamingAccount).toHaveBeenCalledWith('wy');
+    expect(result.current.streamingAccounts[0].loggedIn).toBe(false);
+
+    // Switching back to local (third-party sources) mode navigates from streaming-only tab to search
     await act(async () => {
       await result.current.switchAppMode('local');
     });
     expect(api.updateSettings).toHaveBeenCalledWith({ appMode: 'local' });
-    expect(result.current.tab).toBe('local');
+    expect(result.current.tab).toBe('search');
 
     // Saving resolver config refreshes resolver state
     await act(async () => {

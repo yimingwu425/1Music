@@ -3,6 +3,7 @@ import {
   Download,
   HardDrive,
   Heart,
+  Library,
   Search,
   Settings,
   TrendingUp,
@@ -20,6 +21,7 @@ interface SidebarProps {
   activeDownloads: number;
   savedCount: number;
   localCount: number;
+  connectedAccounts: number;
   liquidGlassEnabled: boolean;
   t: (key: TranslationKey) => string;
 }
@@ -32,6 +34,7 @@ export function Sidebar({
   activeDownloads,
   savedCount,
   localCount,
+  connectedAccounts,
   liquidGlassEnabled,
   t,
 }: SidebarProps) {
@@ -54,11 +57,11 @@ export function Sidebar({
     icon: typeof Search;
     badge?: number;
   }> = [
+    { id: 'library', label: t('nav.library'), icon: Library, badge: connectedAccounts || undefined },
     { id: 'discover', label: t('nav.discover'), icon: Compass },
     { id: 'rankings', label: t('nav.rankings'), icon: TrendingUp },
     { id: 'search', label: t('nav.search'), icon: Search },
     { id: 'saved', label: t('nav.saved'), icon: Heart, badge: savedCount || undefined },
-    { id: 'downloads', label: t('nav.downloads'), icon: Download, badge: activeDownloads || undefined },
     { id: 'settings', label: t('nav.settings'), icon: Settings },
   ];
 

@@ -3,6 +3,8 @@ import {
   FileCode2,
   FlaskConical,
   KeyRound,
+  LogIn,
+  LogOut,
   PackagePlus,
   RefreshCw,
   Terminal,
@@ -22,6 +24,8 @@ import {
   type ResolverTestResult,
   type SourceScriptSummary,
   type SourceSyncSnapshot,
+  type StreamingAccountStatus,
+  type StreamingPlatform,
 } from '../api/client';
 import type { Language, TranslationKey } from '../i18n';
 import { PLAYER_TRANSITION_TIERS } from '../motion/spring';
@@ -32,11 +36,14 @@ export interface SettingsViewProps {
   sourceList: SourceScriptSummary[];
   resolvers: ResolverConfig[];
   plugins: PluginSummary[];
+  streamingAccounts: StreamingAccountStatus[];
   openApiUrl: string;
   openApiToken?: string | null;
   onUpdateSettings: (patch: Partial<AppSettings>, notify?: boolean) => Promise<boolean | void>;
   onChangePlayQuality: (quality: Quality) => Promise<void>;
   onSwitchMode: (mode: AppMode) => Promise<void>;
+  onOpenStreamingLogin: (platform: StreamingPlatform) => void;
+  onLogoutStreaming: (platform: StreamingPlatform) => Promise<void>;
   onResyncSources: () => Promise<void>;
   onImportLxScript: (filename: string, script: string) => Promise<void>;
   onToggleLxScript: (id: string, enabled: boolean) => Promise<void>;
@@ -83,11 +90,14 @@ export function SettingsView({
   sourceList,
   resolvers,
   plugins,
+  streamingAccounts,
   openApiUrl,
   openApiToken,
   onUpdateSettings,
   onChangePlayQuality,
   onSwitchMode,
+  onOpenStreamingLogin,
+  onLogoutStreaming,
   onResyncSources,
   onImportLxScript,
   onToggleLxScript,
@@ -258,7 +268,12 @@ export function SettingsView({
       <h2 className="settings-section-title">{t('settings.sectionGeneral')}</h2>
       <div className="settings-list">
         <div className="setting-row">
-          <span className="setting-label">{t('settings.appMode')}</span>
+          <div>
+            <span className="setting-label">{t('settings.appMode')}</span>
+            <p className="setting-subhint">
+              {settings.appMode === 'streaming' ? t('mode.streamingDesc') : t('mode.localDesc')}
+            </p>
+          </div>
           <div className="segmented" role="group" aria-label={t('settings.appMode')}>
             <button
               type="button"
@@ -276,6 +291,50 @@ export function SettingsView({
             >
               {t('mode.streaming')}
             </button>
+          </div>
+        </div>
+
+        {/* Official Streaming Platform Accounts quick management */}
+        <div className="setting-row setting-row-block">
+          <div className="setting-label" style={{ marginBottom: 10 }}>
+            {t('settings.sectionStreamingAccounts')}
+          </div>
+          <div className="settings-account-list">
+            {streamingAccounts.map((acc) => {
+              const label = t(`streaming.platform.${acc.platform}` as TranslationKey);
+              return (
+                <div key={acc.platform} className="settings-account-row">
+                  <div className="settings-account-info">
+                    <span className={`platform-dot platform-dot-${acc.platform}`} />
+                    <span className="settings-account-name">{label}</span>
+                    <span className="settings-account-status">
+                      {acc.loggedIn
+                        ? `${acc.nickname || acc.userId}${acc.extraLabel ? ` · ${acc.extraLabel}` : ''}`
+                        : t('streaming.disconnected')}
+                    </span>
+                  </div>
+                  {acc.loggedIn ? (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => void onLogoutStreaming(acc.platform)}
+                    >
+                      <LogOut size={13} strokeWidth={1.9} />
+                      {t('streaming.signOut')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => onOpenStreamingLogin(acc.platform)}
+                    >
+                      <LogIn size={13} strokeWidth={1.9} />
+                      {t('streaming.signIn')}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
 

@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Disc3, Loader2, Music, Sparkles, TrendingUp } from 'lucide-react';
-import { api, type CollectionSummary, type DiscoverFeed } from '../api/client';
+import {
+  api,
+  type CollectionSummary,
+  type DiscoverFeed,
+  type StreamingPlatform,
+} from '../api/client';
 import type { TranslationKey } from '../i18n';
 import { LiquidGlassSurface } from '../components/LiquidGlass';
 import { useSharedArtwork } from '../motion/sharedArtworkStore';
@@ -11,6 +16,8 @@ interface DiscoverViewProps {
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
+const STREAMING_FILTERS: Array<StreamingPlatform | 'all'> = ['all', 'wy', 'tx', 'ytm'];
+
 function formatPlayCount(count?: number | null): string {
   if (!count || count <= 0) return '';
   if (count >= 100_000_000) return `${(count / 100_000_000).toFixed(1)}亿`;
@@ -18,42 +25,51 @@ function formatPlayCount(count?: number | null): string {
   return String(count);
 }
 
-let cachedDiscoverFeed: DiscoverFeed | null = null;
+const cachedDiscoverByPlatform = new Map<string, DiscoverFeed>();
 
 export function DiscoverView({
   liquidGlassEnabled,
   onOpenCollection,
   t,
 }: DiscoverViewProps) {
-  const [feed, setFeed] = useState<DiscoverFeed | null>(() => cachedDiscoverFeed);
-  const [loading, setLoading] = useState(!cachedDiscoverFeed);
-  const [failed, setFailed] = useState(false);
+  const [platform, setPlatform] = useState<StreamingPlatform | 'all'>('all');
   const [reloadSeq, setReloadSeq] = useState(0);
+  const requestKey = `${platform}:${reloadSeq}`;
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    feed: DiscoverFeed | null;
+    failed: boolean;
+  } | null>(() => {
+    const cached = cachedDiscoverByPlatform.get('all');
+    return cached ? { key: 'all:0', feed: cached, failed: false } : null;
+  });
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
 
   useEffect(() => {
     let cancelled = false;
     api
-      .streamingDiscover()
+      .streamingDiscover(platform)
       .then((data) => {
         if (!cancelled) {
-          cachedDiscoverFeed = data;
-          setFeed(data);
-          setFailed(false);
+          cachedDiscoverByPlatform.set(platform, data);
+          setLoaded({ key: requestKey, feed: data, failed: false });
         }
       })
       .catch(() => {
-        if (!cancelled && !cachedDiscoverFeed) {
-          setFailed(true);
+        if (!cancelled) {
+          const fallback = cachedDiscoverByPlatform.get(platform) ?? null;
+          setLoaded({ key: requestKey, feed: fallback, failed: !fallback });
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [reloadSeq]);
+  }, [platform, requestKey]);
+
+  const cachedForPlatform = cachedDiscoverByPlatform.get(platform) ?? null;
+  const feed = loaded?.key === requestKey ? loaded.feed : cachedForPlatform;
+  const loading = loaded?.key !== requestKey && !feed;
+  const failed = loaded?.key === requestKey ? loaded.failed : false;
 
   const renderCard = (item: CollectionSummary, scopePrefix: string) => {
     const sharedKey = `${scopePrefix}-${item.source}-${item.id}`;
@@ -100,6 +116,22 @@ export function DiscoverView({
           <h1 className="page-title">{t('discover.title')}</h1>
           <p className="page-subtitle">{t('discover.subtitle')}</p>
         </div>
+        <div className="pill-group" role="tablist" aria-label={t('discover.title')}>
+          {STREAMING_FILTERS.map((p) => (
+            <button
+              key={p}
+              type="button"
+              role="tab"
+              aria-selected={platform === p}
+              className={`filter-pill${platform === p ? ' active' : ''}`}
+              onClick={() => setPlatform(p)}
+            >
+              {p === 'all'
+                ? t('search.allPlatforms')
+                : t(`search.platform.${p}` as TranslationKey)}
+            </button>
+          ))}
+        </div>
       </div>
 
       {loading && !feed ? (
@@ -113,11 +145,7 @@ export function DiscoverView({
           <button
             type="button"
             className="btn-secondary"
-            onClick={() => {
-              setLoading(true);
-              setFailed(false);
-              setReloadSeq((n) => n + 1);
-            }}
+            onClick={() => setReloadSeq((n) => n + 1)}
           >
             {t('player.retry')}
           </button>
