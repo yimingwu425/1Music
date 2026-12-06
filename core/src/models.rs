@@ -9,12 +9,13 @@ pub enum Platform {
     Tx,
     Wy,
     Mg,
+    Ytm,
     Local,
     Plugin,
 }
 
 impl Platform {
-    /// Built-in online search platforms used by aggregate search and cross-platform failover.
+    /// Built-in online search platforms used by third-party LX scripts and cross-platform failover.
     pub const ALL: [Platform; 5] = [
         Platform::Kw,
         Platform::Kg,
@@ -22,6 +23,9 @@ impl Platform {
         Platform::Wy,
         Platform::Mg,
     ];
+
+    /// Official streaming-mode platforms supporting direct account login (NetEase, QQ Music, YouTube Music).
+    pub const STREAMING: [Platform; 3] = [Platform::Wy, Platform::Tx, Platform::Ytm];
 
     pub fn is_built_in_online(&self) -> bool {
         matches!(
@@ -37,6 +41,7 @@ impl Platform {
             Platform::Tx => "tx",
             Platform::Wy => "wy",
             Platform::Mg => "mg",
+            Platform::Ytm => "ytm",
             Platform::Local => "local",
             Platform::Plugin => "plugin",
         }
@@ -49,6 +54,7 @@ impl Platform {
             "tx" => Some(Platform::Tx),
             "wy" => Some(Platform::Wy),
             "mg" => Some(Platform::Mg),
+            "ytm" | "youtube" | "youtubemusic" => Some(Platform::Ytm),
             "local" => Some(Platform::Local),
             "plugin" => Some(Platform::Plugin),
             _ => None,
@@ -705,6 +711,96 @@ pub struct DiscoverFeed {
     pub plugin_collections: Vec<CollectionSummary>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamingPlatform {
+    Wy,
+    Tx,
+    Ytm,
+}
+
+impl StreamingPlatform {
+    pub const ALL: [StreamingPlatform; 3] = [
+        StreamingPlatform::Wy,
+        StreamingPlatform::Tx,
+        StreamingPlatform::Ytm,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StreamingPlatform::Wy => "wy",
+            StreamingPlatform::Tx => "tx",
+            StreamingPlatform::Ytm => "ytm",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wy" | "netease" | "ncm" => Some(StreamingPlatform::Wy),
+            "tx" | "qq" | "qqmusic" => Some(StreamingPlatform::Tx),
+            "ytm" | "youtube" | "youtubemusic" => Some(StreamingPlatform::Ytm),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamingAccountStatus {
+    pub platform: StreamingPlatform,
+    pub logged_in: bool,
+    pub user_id: String,
+    pub nickname: String,
+    pub avatar_url: Option<String>,
+    pub extra_label: String,
+    pub login_method: String,
+    pub updated_at: i64,
+}
+
+impl StreamingAccountStatus {
+    pub fn logged_out(platform: StreamingPlatform) -> Self {
+        Self {
+            platform,
+            logged_in: false,
+            user_id: String::new(),
+            nickname: String::new(),
+            avatar_url: None,
+            extra_label: String::new(),
+            login_method: String::new(),
+            updated_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrLoginSession {
+    pub session_id: String,
+    pub platform: StreamingPlatform,
+    pub channel: String,
+    pub qr_image_data_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_url: Option<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrPollResult {
+    pub status: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<StreamingAccountStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamingLibraryOverview {
+    pub accounts: Vec<StreamingAccountStatus>,
+    pub playlists: Vec<CollectionSummary>,
+    pub daily_songs: Vec<Track>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ServerEvent {
@@ -716,6 +812,7 @@ pub enum ServerEvent {
     Sources(SourceSyncSnapshot),
     ResolversUpdated,
     PluginsUpdated,
+    AccountsUpdated,
 }
 
 pub fn format_play_time(secs: f64) -> String {

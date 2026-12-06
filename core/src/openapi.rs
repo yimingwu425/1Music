@@ -248,6 +248,8 @@ mod tests {
         let resolvers = crate::resolvers::ResolverManager::new(storage.clone(), tx.clone());
         let plugins = crate::plugins::PluginManager::new(storage.clone(), tx.clone());
         let local_library = crate::local_library::LocalLibrary::new(storage.clone());
+        let streaming =
+            crate::streaming::StreamingManager::new(client.clone(), storage.clone(), tx.clone());
         let proxy = StreamProxy::new(client.clone());
         let player = PlayerManager::new(
             client.clone(),
@@ -256,6 +258,7 @@ mod tests {
             resolvers.clone(),
             plugins.clone(),
             local_library.clone(),
+            streaming.clone(),
             proxy.clone(),
             tx.clone(),
         );
@@ -269,6 +272,7 @@ mod tests {
             resolvers,
             plugins,
             local_library,
+            streaming,
             player,
             downloads,
             proxy,

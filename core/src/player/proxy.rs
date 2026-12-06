@@ -112,7 +112,53 @@ impl StreamProxy {
     }
 }
 
+const DEFAULT_STREAM_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+const TRUSTED_OFFICIAL_CDN_SUFFIXES: &[&str] = &[
+    ".126.net",
+    ".music.163.com",
+    ".qqmusic.qq.com",
+    ".googlevideo.com",
+    ".ytimg.com",
+];
+
+fn is_trusted_official_cdn_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    TRUSTED_OFFICIAL_CDN_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix) && lower.len() > suffix.len())
+}
+
+fn apply_stream_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &HashMap<String, String>,
+    referer: Option<&str>,
+    range_header: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let has_ua = headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent"));
+    if !has_ua {
+        req = req.header("User-Agent", DEFAULT_STREAM_UA);
+    }
+    let has_referer = headers.keys().any(|k| k.eq_ignore_ascii_case("referer"));
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if !FORBIDDEN_STREAM_HEADERS.contains(&lower.as_str()) {
+            req = req.header(k.as_str(), v.as_str());
+        }
+    }
+    if !has_referer {
+        if let Some(r) = referer {
+            req = req.header("Referer", r);
+        }
+    }
+    if let Some(range) = range_header {
+        req = req.header("Range", range);
+    }
+    req
+}
+
 async fn send_pinned_public_stream(
+    shared_client: &Client,
     initial_url: &str,
     headers: &HashMap<String, String>,
     referer: Option<&str>,
@@ -124,6 +170,28 @@ async fn send_pinned_public_stream(
             "invalid upstream stream url".into(),
         )
     })?;
+
+    // Fast proxy-aware path for verified HTTPS official streaming CDNs (NetEase / QQ Music / YouTube Music).
+    // Honors system HTTP/SOCKS/TUN proxies while restricting redirects strictly to HTTPS + allowlisted CDN hosts.
+    if url.scheme() == "https"
+        && url
+            .host_str()
+            .map(is_trusted_official_cdn_host)
+            .unwrap_or(false)
+    {
+        let req = apply_stream_headers(
+            shared_client.get(url.clone()),
+            headers,
+            referer,
+            range_header,
+        );
+        return req.send().await.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("upstream stream error: {}", e.without_url()),
+            )
+        });
+    }
 
     for hop in 0..=MAX_STREAM_REDIRECTS {
         if !matches!(url.scheme(), "https" | "http") {
@@ -148,29 +216,24 @@ async fn send_pinned_public_stream(
             .connect_timeout(Duration::from_secs(5))
             .resolve_to_addrs(host, &pinned)
             .build()
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("stream client error: {e}")))?;
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("stream client error: {}", e.without_url()),
+                )
+            })?;
 
-        let mut req = pinned_client.get(url.clone()).header(
-            "User-Agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        let req = apply_stream_headers(
+            pinned_client.get(url.clone()),
+            headers,
+            referer,
+            range_header,
         );
-        for (k, v) in headers {
-            let lower = k.to_ascii_lowercase();
-            if !FORBIDDEN_STREAM_HEADERS.contains(&lower.as_str()) {
-                req = req.header(k.as_str(), v.as_str());
-            }
-        }
-        if let Some(r) = referer {
-            req = req.header("Referer", r);
-        }
-        if let Some(range) = range_header {
-            req = req.header("Range", range);
-        }
 
         let resp = req.send().await.map_err(|e| {
             (
                 StatusCode::BAD_GATEWAY,
-                format!("upstream stream error: {e}"),
+                format!("upstream stream error: {}", e.without_url()),
             )
         })?;
 
@@ -220,6 +283,7 @@ pub async fn stream_handler(
 
             let upstream = if strict_ssrf {
                 match send_pinned_public_stream(
+                    &proxy.client,
                     &upstream_url,
                     &headers,
                     referer.as_deref(),
@@ -234,31 +298,21 @@ pub async fn stream_handler(
                     }
                 }
             } else {
-                let mut req = proxy.client.get(&upstream_url).header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                let req = apply_stream_headers(
+                    proxy.client.get(&upstream_url),
+                    &headers,
+                    referer.as_deref(),
+                    range_str,
                 );
-
-                for (k, v) in &headers {
-                    let lower = k.to_ascii_lowercase();
-                    if !FORBIDDEN_STREAM_HEADERS.contains(&lower.as_str()) {
-                        req = req.header(k.as_str(), v.as_str());
-                    }
-                }
-                if let Some(ref referer) = referer {
-                    req = req.header("Referer", referer);
-                }
-                if let Some(r) = range_str {
-                    req = req.header("Range", r);
-                }
 
                 match req.send().await {
                     Ok(r) => r,
                     Err(e) => {
-                        tracing::warn!(token = %token, error = %e, "upstream audio stream proxy error");
+                        let safe_err = e.without_url();
+                        tracing::warn!(token = %token, error = %safe_err, "upstream audio stream proxy error");
                         return (
                             StatusCode::BAD_GATEWAY,
-                            format!("upstream stream error: {e}"),
+                            format!("upstream stream error: {safe_err}"),
                         )
                             .into_response();
                     }

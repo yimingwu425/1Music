@@ -2438,5 +2438,364 @@ button:disabled {
   }
 }
 
+/* ==========================================================================
+   Streaming Mode — Official Accounts & QR/Cookie Login Modal
+   ========================================================================== */
+.platform-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.platform-dot-wy {
+  background: #e60026;
+  box-shadow: 0 0 10px rgb(230 0 38 / 0.45);
+}
+
+.platform-dot-tx {
+  background: #1ec76a;
+  box-shadow: 0 0 10px rgb(30 199 106 / 0.45);
+}
+
+.platform-dot-ytm {
+  background: #ff2b4a;
+  box-shadow: 0 0 10px rgb(255 43 74 / 0.45);
+}
+
+.streaming-account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 14px;
+  margin-bottom: 24px;
+}
+
+.streaming-account-card {
+  padding: 16px 18px;
+  border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--edge-glass);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.streaming-account-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.streaming-account-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--surface-strong);
+  border: 1px solid var(--edge-specular);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.streaming-account-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.streaming-account-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.streaming-account-platform {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.streaming-account-user {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.streaming-account-extra {
+  margin-top: 2px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.streaming-account-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.streaming-status-pill {
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-strong);
+  color: var(--muted);
+}
+
+.streaming-status-pill.ok {
+  background: var(--success-bg);
+  color: var(--success-fg);
+}
+
+.streaming-account-btn {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  gap: 6px;
+}
+
+.setting-subhint {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.setting-row-block {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.settings-account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.settings-account-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.settings-account-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+.settings-account-status {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.streaming-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-toast) - 10);
+  background: rgb(0 0 0 / 0.56);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.streaming-modal-card {
+  width: min(460px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  padding: 22px 24px;
+  border-radius: 22px;
+  background: var(--surface-strong);
+  border: 1px solid var(--edge-glass);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: var(--shadow-modal);
+}
+
+.streaming-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.streaming-modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.streaming-modal-title-row h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.streaming-modal-tabs {
+  align-self: stretch;
+  display: flex;
+}
+
+.streaming-modal-tabs .seg-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.streaming-qr-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 0 4px;
+}
+
+.streaming-qr-frame {
+  position: relative;
+  width: 212px;
+  height: 212px;
+  border-radius: 18px;
+  background: #ffffff;
+  padding: 12px;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.22);
+}
+
+.streaming-qr-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  transition: opacity 200ms ease;
+}
+
+.streaming-qr-img.dimmed {
+  opacity: 0.28;
+}
+
+.streaming-qr-overlay {
+  position: absolute;
+  inset: 0;
+  border-radius: 18px;
+  background: rgb(255 255 255 / 0.88);
+  color: #0e8a48;
+  display: grid;
+  place-items: center;
+}
+
+.streaming-qr-status {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.streaming-qr-status.error {
+  color: var(--error-fg);
+}
+
+.streaming-cookie-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.streaming-field-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.streaming-cookie-textarea {
+  width: 100%;
+  height: auto;
+  min-height: 92px;
+  padding: 10px 12px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.streaming-cookie-hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.streaming-extra-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.streaming-extra-fields > div {
+  min-width: 0;
+}
+
+@media (max-width: 480px) {
+  .streaming-extra-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
+.streaming-error-box {
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  color: var(--error-fg);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.streaming-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+
 
 

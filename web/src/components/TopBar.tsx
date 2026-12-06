@@ -1,16 +1,28 @@
-import { Moon, RefreshCw, Sun } from 'lucide-react';
-import type { Appearance, SourceSyncSnapshot } from '../api/client';
+import { Moon, RefreshCw, Sun, UserCheck } from 'lucide-react';
+import type { AppMode, Appearance, SourceSyncSnapshot } from '../api/client';
 import type { TranslationKey } from '../i18n';
 
 interface TopBarProps {
+  mode: AppMode;
   sources: SourceSyncSnapshot;
+  connectedAccounts: number;
   appearance: Appearance;
   onResync: () => void;
+  onOpenLibrary: () => void;
   onToggleTheme: () => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
-export function TopBar({ sources, appearance, onResync, onToggleTheme, t }: TopBarProps) {
+export function TopBar({
+  mode,
+  sources,
+  connectedAccounts,
+  appearance,
+  onResync,
+  onOpenLibrary,
+  onToggleTheme,
+  t,
+}: TopBarProps) {
   const isBusy = sources.state === 'syncing' || sources.state === 'probing';
   const isDark =
     appearance === 'dark' ||
@@ -38,18 +50,39 @@ export function TopBar({ sources, appearance, onResync, onToggleTheme, t }: TopB
   return (
     <header className="topbar">
       <div className="topbar-right">
-        <button
-          type="button"
-          className="source-pill"
-          onClick={onResync}
-          disabled={isBusy}
-          title={t('sources.resyncTitle')}
-          data-testid="source-health-pill"
-        >
-          <span className={dotClass} aria-hidden="true" />
-          <span className="tabular">{pillLabel}</span>
-          <RefreshCw size={12} strokeWidth={1.75} />
-        </button>
+        {mode === 'streaming' ? (
+          <button
+            type="button"
+            className="source-pill"
+            onClick={onOpenLibrary}
+            title={t('streaming.accountsTitle')}
+            data-testid="streaming-accounts-pill"
+          >
+            <span
+              className={connectedAccounts > 0 ? 'status-dot' : 'status-dot warn'}
+              aria-hidden="true"
+            />
+            <span className="tabular">
+              {connectedAccounts > 0
+                ? t('streaming.accountsConnected', { n: connectedAccounts })
+                : t('streaming.disconnected')}
+            </span>
+            <UserCheck size={12} strokeWidth={1.85} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="source-pill"
+            onClick={onResync}
+            disabled={isBusy}
+            title={t('sources.resyncTitle')}
+            data-testid="source-health-pill"
+          >
+            <span className={dotClass} aria-hidden="true" />
+            <span className="tabular">{pillLabel}</span>
+            <RefreshCw size={12} strokeWidth={1.75} />
+          </button>
+        )}
 
         <button
           type="button"

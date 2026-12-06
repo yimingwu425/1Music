@@ -9,7 +9,15 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { formatTime, qualityLabel, type PlayerSnapshot, type Quality, type Track } from '../api/client';
+import {
+  canDownloadTrack,
+  formatTime,
+  qualityLabel,
+  type AppMode,
+  type PlayerSnapshot,
+  type Quality,
+  type Track,
+} from '../api/client';
 import type { TranslationKey } from '../i18n';
 import { useSharedArtwork } from '../motion/sharedArtworkStore';
 import { LiquidGlassSurface } from './LiquidGlass';
@@ -18,6 +26,7 @@ import { QualityPopover } from './QualityPopover';
 import { ScrubBar } from './ScrubBar';
 
 interface PlayBarProps {
+  mode: AppMode;
   player: PlayerSnapshot;
   progress: number;
   duration: number;
@@ -40,6 +49,7 @@ interface PlayBarProps {
 }
 
 export function PlayBar({
+  mode,
   player,
   progress,
   duration,
@@ -67,6 +77,7 @@ export function PlayBar({
   const remaining = Math.max(0, duration - progress);
   const badgeText = qualityLabel(player.resolvedQuality ?? playQuality);
   const coverHidden = hiddenKeys.has('mini-player-artwork');
+  const allowDownload = canDownloadTrack(track, mode);
 
   return (
     <div className="playbar-wrap">
@@ -124,7 +135,7 @@ export function PlayBar({
             style={{ opacity: coverHidden ? 0 : 1 }}
           >
             {track.picUrl ? (
-              <img src={track.picUrl} alt={track.name} />
+              <img src={track.picUrl} alt={track.name} referrerPolicy="no-referrer" />
             ) : (
               <Music size={15} strokeWidth={1.6} />
             )}
@@ -194,15 +205,17 @@ export function PlayBar({
             <Heart size={15} strokeWidth={1.8} fill={isSaved ? 'currentColor' : 'none'} />
           </button>
 
-          <button
-            type="button"
-            className="icon-btn"
-            style={{ width: 30, height: 30 }}
-            onClick={() => onDownload(track)}
-            title={t('track.download')}
-          >
-            <Download size={15} strokeWidth={1.8} />
-          </button>
+          {allowDownload && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 30, height: 30 }}
+              onClick={() => onDownload(track)}
+              title={t('track.download')}
+            >
+              <Download size={15} strokeWidth={1.8} />
+            </button>
+          )}
 
           <button
             type="button"

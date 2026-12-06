@@ -1,7 +1,8 @@
 use crate::download::DownloadManager;
 use crate::local_library::LocalLibrary;
 use crate::models::{
-    AppSettingsPatch, Platform, PlayMode, Quality, ResolverConfig, ResolverKind, ServerEvent, Track,
+    AppMode, AppSettingsPatch, Platform, PlayMode, Quality, ResolverConfig, ResolverKind,
+    ServerEvent, StreamingPlatform, Track,
 };
 use crate::platforms;
 use crate::player::proxy::{stream_handler, StreamProxy};
@@ -13,6 +14,7 @@ use crate::security::{
 };
 use crate::sources::SourceManager;
 use crate::storage::Storage;
+use crate::streaming::StreamingManager;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware;
@@ -42,6 +44,7 @@ pub struct AppState {
     pub resolvers: Arc<ResolverManager>,
     pub plugins: Arc<PluginManager>,
     pub local_library: Arc<LocalLibrary>,
+    pub streaming: Arc<StreamingManager>,
     pub player: Arc<PlayerManager>,
     pub downloads: Arc<DownloadManager>,
     pub proxy: Arc<StreamProxy>,
@@ -55,10 +58,37 @@ struct SearchQuery {
     q: String,
     #[serde(default)]
     platform: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
     #[serde(default = "default_page")]
     page: u32,
     #[serde(default = "default_limit")]
     limit: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamingFilterQuery {
+    #[serde(default)]
+    platform: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartQrRequest {
+    platform: String,
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CookieLoginRequest {
+    platform: String,
+    cookie: String,
+    #[serde(default)]
+    visitor_data: Option<String>,
+    #[serde(default)]
+    data_sync_id: Option<String>,
 }
 
 fn default_page() -> u32 {
@@ -201,6 +231,21 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         .route("/api/local/tracks", get(list_local_tracks))
         .route("/api/local/scan", post(scan_local_tracks))
         .route("/api/local/cover/{id}", get(get_local_cover))
+        .route("/api/streaming/accounts", get(list_streaming_accounts))
+        .route("/api/streaming/accounts/qr/start", post(start_streaming_qr))
+        .route(
+            "/api/streaming/accounts/qr/poll/{session_id}",
+            get(poll_streaming_qr),
+        )
+        .route(
+            "/api/streaming/accounts/cookie",
+            post(login_streaming_cookie),
+        )
+        .route(
+            "/api/streaming/accounts/{platform}",
+            delete(logout_streaming_account),
+        )
+        .route("/api/streaming/library", get(streaming_library))
         .route("/api/streaming/discover", get(streaming_discover))
         .route("/api/streaming/rankings", get(streaming_rankings))
         .route(
@@ -246,6 +291,7 @@ async fn bootstrap(State(st): State<AppState>) -> Json<Value> {
         "sourceList": st.sources.list_summaries(),
         "resolvers": st.resolvers.list_configs(),
         "plugins": st.plugins.list_summaries(),
+        "streamingAccounts": st.streaming.list_account_statuses(),
         "openApiUrl": st.openapi_addr,
         "openApiToken": st.openapi_token,
         "version": env!("CARGO_PKG_VERSION"),
@@ -275,8 +321,38 @@ async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Jso
     if query.is_empty() {
         return Json(json!({ "tracks": [], "query": "" }));
     }
-    let platform_raw = q.platform.as_deref().unwrap_or("all");
-    if platform_raw == "plugin" {
+    let platform_raw = q.platform.as_deref().unwrap_or("all").trim();
+    let effective_mode = match q.mode.as_deref().map(str::trim) {
+        Some("streaming") => AppMode::Streaming,
+        Some("local") => AppMode::Local,
+        _ => st.storage.get_settings().app_mode,
+    };
+
+    // Official Streaming Mode search (or explicit YouTube Music query/alias): NetEase + QQ Music + YouTube Music
+    let parsed_streaming = StreamingPlatform::parse(platform_raw);
+    if parsed_streaming == Some(StreamingPlatform::Ytm)
+        || (effective_mode == AppMode::Streaming && !platform_raw.eq_ignore_ascii_case("plugin"))
+    {
+        let sp_filter = if platform_raw.eq_ignore_ascii_case("all") || platform_raw.is_empty() {
+            None
+        } else if let Some(sp) = parsed_streaming {
+            Some(sp)
+        } else {
+            return Json(json!({
+                "query": query,
+                "platform": platform_raw,
+                "tracks": [],
+            }));
+        };
+        let tracks = st.streaming.search(query, sp_filter, q.page, q.limit).await;
+        return Json(json!({
+            "query": query,
+            "platform": sp_filter.map(|p| p.as_str()).unwrap_or("all"),
+            "tracks": tracks,
+        }));
+    }
+
+    if platform_raw.eq_ignore_ascii_case("plugin") {
         let tracks = st.plugins.search_all(query, q.page, q.limit).await;
         return Json(json!({
             "query": query,
@@ -284,10 +360,16 @@ async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Jso
             "tracks": tracks,
         }));
     }
-    let platform = if platform_raw == "all" || platform_raw.is_empty() {
+    let platform = if platform_raw.eq_ignore_ascii_case("all") || platform_raw.is_empty() {
         None
+    } else if let Some(p) = Platform::parse(platform_raw).filter(Platform::is_built_in_online) {
+        Some(p)
     } else {
-        Platform::parse(platform_raw).filter(Platform::is_built_in_online)
+        return Json(json!({
+            "query": query,
+            "platform": platform_raw,
+            "tracks": [],
+        }));
     };
     let (mut tracks, plugin_tracks) = tokio::join!(
         platforms::aggregate_search(&st.client, query, platform, q.page, q.limit),
@@ -709,22 +791,138 @@ async fn get_local_cover(State(st): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
-async fn streaming_discover(State(st): State<AppState>) -> Json<Value> {
-    let plugin_collections = st.plugins.home_collections().await;
-    let feed = platforms::discover::fetch_discover_feed(&st.client, plugin_collections).await;
+async fn list_streaming_accounts(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({ "accounts": st.streaming.list_account_statuses() }))
+}
+
+async fn start_streaming_qr(
+    State(st): State<AppState>,
+    Json(req): Json<StartQrRequest>,
+) -> impl IntoResponse {
+    let Some(platform) = StreamingPlatform::parse(&req.platform) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unsupported streaming platform" })),
+        )
+            .into_response();
+    };
+    match st
+        .streaming
+        .start_qr_login(platform, req.channel.as_deref())
+        .await
+    {
+        Ok(session) => (StatusCode::OK, Json(json!(session))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn poll_streaming_qr(
+    State(st): State<AppState>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    match st.streaming.poll_qr_login(&session_id).await {
+        Ok(result) => (StatusCode::OK, Json(json!(result))).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn login_streaming_cookie(
+    State(st): State<AppState>,
+    Json(req): Json<CookieLoginRequest>,
+) -> impl IntoResponse {
+    let Some(platform) = StreamingPlatform::parse(&req.platform) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unsupported streaming platform" })),
+        )
+            .into_response();
+    };
+    match st
+        .streaming
+        .login_with_cookie(
+            platform,
+            &req.cookie,
+            req.visitor_data.as_deref(),
+            req.data_sync_id.as_deref(),
+        )
+        .await
+    {
+        Ok(account) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "account": account,
+                "accounts": st.streaming.list_account_statuses(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn logout_streaming_account(
+    State(st): State<AppState>,
+    Path(platform_str): Path<String>,
+) -> impl IntoResponse {
+    let Some(platform) = StreamingPlatform::parse(&platform_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unsupported streaming platform" })),
+        )
+            .into_response();
+    };
+    match st.streaming.logout(platform) {
+        Ok(accounts) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "accounts": accounts })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn streaming_library(State(st): State<AppState>) -> Json<Value> {
+    let overview = st.streaming.library_overview().await;
+    Json(json!(overview))
+}
+
+async fn streaming_discover(
+    State(st): State<AppState>,
+    Query(q): Query<StreamingFilterQuery>,
+) -> Json<Value> {
+    let filter = q
+        .platform
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "all")
+        .and_then(StreamingPlatform::parse);
+    let plugin_collections = if filter.is_none() {
+        st.plugins.home_collections().await
+    } else {
+        Vec::new()
+    };
+    let feed = st.streaming.discover_feed(filter, plugin_collections).await;
     Json(json!(feed))
 }
 
-async fn streaming_rankings(State(st): State<AppState>) -> Json<Value> {
-    let (mut rankings, plugin_collections) = tokio::join!(
-        platforms::discover::fetch_wy_rankings(&st.client),
-        st.plugins.home_collections()
-    );
-    for c in plugin_collections {
-        if c.kind == "ranking" {
-            rankings.push(c);
-        }
-    }
+async fn streaming_rankings(
+    State(st): State<AppState>,
+    Query(q): Query<StreamingFilterQuery>,
+) -> Json<Value> {
+    let filter = q
+        .platform
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "all")
+        .and_then(StreamingPlatform::parse);
+    let plugin_collections = if filter.is_none() {
+        st.plugins.home_collections().await
+    } else {
+        Vec::new()
+    };
+    let rankings = st.streaming.rankings(filter, plugin_collections).await;
     Json(json!({ "rankings": rankings }))
 }
 
@@ -738,7 +936,7 @@ async fn streaming_collection_detail(
             Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
         }
     } else {
-        match platforms::discover::fetch_wy_playlist_detail(&st.client, &id, &kind).await {
+        match st.streaming.collection_detail(&source, &kind, &id).await {
             Ok(detail) => (StatusCode::OK, Json(json!(detail))).into_response(),
             Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
         }
@@ -781,6 +979,7 @@ mod tests {
         let resolvers = ResolverManager::new(storage.clone(), tx.clone());
         let plugins = PluginManager::new(storage.clone(), tx.clone());
         let local_library = LocalLibrary::new(storage.clone());
+        let streaming = StreamingManager::new(client.clone(), storage.clone(), tx.clone());
         let proxy = StreamProxy::new(client.clone());
         let player = PlayerManager::new(
             client.clone(),
@@ -789,6 +988,7 @@ mod tests {
             resolvers.clone(),
             plugins.clone(),
             local_library.clone(),
+            streaming.clone(),
             proxy.clone(),
             tx.clone(),
         );
@@ -802,6 +1002,7 @@ mod tests {
             resolvers,
             plugins,
             local_library,
+            streaming,
             player,
             downloads,
             proxy,
@@ -816,6 +1017,20 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
+
+        // Streaming accounts endpoint should return NetEase, QQ Music, and YouTube Music logged out by default
+        let acc_resp = client
+            .get(format!("http://{addr}/api/streaming/accounts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acc_resp.status(), StatusCode::OK);
+        let acc_json: Value = acc_resp.json().await.unwrap();
+        let accounts = acc_json.get("accounts").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(accounts.len(), 3);
+        assert!(accounts
+            .iter()
+            .all(|a| a.get("loggedIn") == Some(&Value::Bool(false))));
 
         let ok = client
             .get(format!("http://{addr}/api/health"))

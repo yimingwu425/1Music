@@ -1,64 +1,92 @@
 import { useEffect, useState } from 'react';
 import { Disc3, Loader2, Music, Sparkles, TrendingUp } from 'lucide-react';
-import { api, type CollectionSummary, type DiscoverFeed } from '../api/client';
-import type { TranslationKey } from '../i18n';
+import {
+  api,
+  safeRemoteImageUrl,
+  type CollectionSummary,
+  type DiscoverFeed,
+  type StreamingPlatform,
+} from '../api/client';
+import type { Language, TranslationKey } from '../i18n';
 import { LiquidGlassSurface } from '../components/LiquidGlass';
 import { useSharedArtwork } from '../motion/sharedArtworkStore';
 
 interface DiscoverViewProps {
+  language: Language;
   liquidGlassEnabled: boolean;
   onOpenCollection: (collection: CollectionSummary, sharedKey: string) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
-function formatPlayCount(count?: number | null): string {
+const STREAMING_FILTERS: Array<StreamingPlatform | 'all'> = ['all', 'wy', 'tx', 'ytm'];
+
+function formatPlayCount(count: number | null | undefined, language: Language): string {
   if (!count || count <= 0) return '';
+  if (language === 'en') {
+    if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+    if (count >= 1_000) return `${Math.round(count / 1_000)}K`;
+    return String(count);
+  }
   if (count >= 100_000_000) return `${(count / 100_000_000).toFixed(1)}亿`;
   if (count >= 10_000) return `${Math.round(count / 10_000)}万`;
   return String(count);
 }
 
-let cachedDiscoverFeed: DiscoverFeed | null = null;
+const cachedDiscoverByPlatform = new Map<string, DiscoverFeed>();
 
 export function DiscoverView({
+  language,
   liquidGlassEnabled,
   onOpenCollection,
   t,
 }: DiscoverViewProps) {
-  const [feed, setFeed] = useState<DiscoverFeed | null>(() => cachedDiscoverFeed);
-  const [loading, setLoading] = useState(!cachedDiscoverFeed);
-  const [failed, setFailed] = useState(false);
+  const [platform, setPlatform] = useState<StreamingPlatform | 'all'>('all');
   const [reloadSeq, setReloadSeq] = useState(0);
+  const requestKey = `${platform}:${reloadSeq}`;
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    feed: DiscoverFeed | null;
+    failed: boolean;
+  } | null>(() => {
+    const cached = cachedDiscoverByPlatform.get('all');
+    return cached ? { key: 'all:0', feed: cached, failed: false } : null;
+  });
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
 
   useEffect(() => {
     let cancelled = false;
     api
-      .streamingDiscover()
+      .streamingDiscover(platform)
       .then((data) => {
         if (!cancelled) {
-          cachedDiscoverFeed = data;
-          setFeed(data);
-          setFailed(false);
+          cachedDiscoverByPlatform.set(platform, data);
+          setLoaded({ key: requestKey, feed: data, failed: false });
         }
       })
       .catch(() => {
-        if (!cancelled && !cachedDiscoverFeed) {
-          setFailed(true);
+        if (!cancelled) {
+          const fallback = cachedDiscoverByPlatform.get(platform) ?? null;
+          setLoaded({ key: requestKey, feed: fallback, failed: !fallback });
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [reloadSeq]);
+  }, [platform, requestKey]);
+
+  const cachedForPlatform = cachedDiscoverByPlatform.get(platform) ?? null;
+  const feed = loaded?.key === requestKey ? loaded.feed : cachedForPlatform;
+  const loading = loaded?.key !== requestKey && !feed;
+  const failed = loaded?.key === requestKey ? loaded.failed : false;
+  const hasAnyItems = Boolean(
+    feed && (feed.featured.length > 0 || feed.playlists.length > 0 || feed.rankings.length > 0),
+  );
 
   const renderCard = (item: CollectionSummary, scopePrefix: string) => {
     const sharedKey = `${scopePrefix}-${item.source}-${item.id}`;
     const hidden = hiddenKeys.has(sharedKey);
-    const plays = formatPlayCount(item.playCount);
+    const plays = formatPlayCount(item.playCount, language);
+    const safeCover = safeRemoteImageUrl(item.coverUrl);
     return (
       <button
         key={sharedKey}
@@ -73,8 +101,13 @@ export function DiscoverView({
             className="collection-card-art"
             style={{ opacity: hidden ? 0 : 1 }}
           >
-            {item.coverUrl ? (
-              <img src={item.coverUrl} alt={item.title} loading="lazy" />
+            {safeCover ? (
+              <img
+                src={safeCover}
+                alt={item.title}
+                loading="lazy"
+                referrerPolicy="no-referrer"
+              />
             ) : (
               <div className="collection-card-placeholder">
                 <Music size={30} strokeWidth={1.4} />
@@ -100,24 +133,46 @@ export function DiscoverView({
           <h1 className="page-title">{t('discover.title')}</h1>
           <p className="page-subtitle">{t('discover.subtitle')}</p>
         </div>
+        <div className="pill-group" role="tablist" aria-label={t('discover.title')}>
+          {STREAMING_FILTERS.map((p) => (
+            <button
+              key={p}
+              type="button"
+              role="tab"
+              aria-selected={platform === p}
+              className={`filter-pill${platform === p ? ' active' : ''}`}
+              onClick={() => setPlatform(p)}
+            >
+              {p === 'all'
+                ? t('search.allPlatforms')
+                : t(`search.platform.${p}` as TranslationKey)}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {loading && !feed ? (
-        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+      {loading ? (
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+        >
           <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
           <p>{t('discover.loading')}</p>
         </LiquidGlassSurface>
-      ) : failed && !feed ? (
-        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+      ) : failed || !hasAnyItems ? (
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+        >
           <p>{t('discover.empty')}</p>
           <button
             type="button"
             className="btn-secondary"
-            onClick={() => {
-              setLoading(true);
-              setFailed(false);
-              setReloadSeq((n) => n + 1);
-            }}
+            onClick={() => setReloadSeq((n) => n + 1)}
           >
             {t('player.retry')}
           </button>
@@ -134,6 +189,7 @@ export function DiscoverView({
                 {feed.featured.map((item) => {
                   const sharedKey = `discover-featured-${item.source}-${item.id}`;
                   const hidden = hiddenKeys.has(sharedKey);
+                  const safeCover = safeRemoteImageUrl(item.coverUrl);
                   return (
                     <LiquidGlassSurface
                       key={sharedKey}
@@ -156,8 +212,13 @@ export function DiscoverView({
                           className="featured-hero-art"
                           style={{ opacity: hidden ? 0 : 1 }}
                         >
-                          {item.coverUrl ? (
-                            <img src={item.coverUrl} alt={item.title} loading="lazy" />
+                          {safeCover ? (
+                            <img
+                              src={safeCover}
+                              alt={item.title}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                            />
                           ) : (
                             <Disc3 size={34} strokeWidth={1.4} />
                           )}
@@ -199,18 +260,6 @@ export function DiscoverView({
               </div>
               <div className="collection-grid">
                 {feed.rankings.slice(0, 8).map((item) => renderCard(item, 'discover-chart'))}
-              </div>
-            </div>
-          )}
-
-          {feed && feed.pluginCollections.length > 0 && (
-            <div className="discover-block">
-              <div className="discover-section-head">
-                <Sparkles size={16} strokeWidth={1.9} />
-                <h2>{t('discover.pluginShelf')}</h2>
-              </div>
-              <div className="collection-grid">
-                {feed.pluginCollections.map((item) => renderCard(item, 'discover-plugin'))}
               </div>
             </div>
           )}

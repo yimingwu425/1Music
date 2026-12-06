@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, type CollectionSummary, type Platform, type Track } from './api/client';
+import {
+  api,
+  type AppMode,
+  type CollectionSummary,
+  type Platform,
+  type StreamingAccountStatus,
+  type StreamingPlatform,
+  type Track,
+} from './api/client';
 import { LiquidGlassFilters } from './components/LiquidGlass';
 import { PlayBar } from './components/PlayBar';
 import { PlaybackErrorBanner } from './components/PlaybackErrorBanner';
 import { Sidebar } from './components/Sidebar';
+import { StreamingLoginModal } from './components/StreamingLoginModal';
 import { ToastStack } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
 import { SharedArtworkProvider } from './motion/SharedArtworkContext';
@@ -20,6 +29,7 @@ import { RankingsView } from './views/RankingsView';
 import { SavedView } from './views/SavedView';
 import { SearchView } from './views/SearchView';
 import { SettingsView } from './views/SettingsView';
+import { StreamingLibraryView } from './views/StreamingLibraryView';
 
 function AppInner() {
   const store = useAppStore();
@@ -34,6 +44,9 @@ function AppInner() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const searchSeqRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Official streaming account login modal (NetEase / QQ Music / YouTube Music)
+  const [loginModalPlatform, setLoginModalPlatform] = useState<StreamingPlatform | null>(null);
 
   // Active streaming collection detail (playlist / chart) with FLIP return anchor
   const [activeCollection, setActiveCollection] = useState<{
@@ -77,10 +90,27 @@ function AppInner() {
     !store.settings.reduceMotion,
   );
 
+  const hasEnabledSearchPlugin = useMemo(
+    () => store.plugins.some((p) => p.enabled && p.capabilities.includes('search')),
+    [store.plugins],
+  );
+
+  const isStreamingMode = store.settings.appMode === 'streaming';
+  const effectiveSearchPlatform: Platform | 'all' = useMemo(() => {
+    if (isStreamingMode) {
+      return searchPlatform === 'wy' || searchPlatform === 'tx' || searchPlatform === 'ytm'
+        ? searchPlatform
+        : 'all';
+    }
+    if (searchPlatform === 'ytm') return 'all';
+    if (searchPlatform === 'plugin' && !hasEnabledSearchPlugin) return 'all';
+    return searchPlatform;
+  }, [hasEnabledSearchPlugin, isStreamingMode, searchPlatform]);
+
   const runSearch = useCallback(
     async (queryOverride?: string, platformOverride?: Platform | 'all') => {
       const q = (queryOverride ?? searchQuery).trim();
-      const plat = platformOverride ?? searchPlatform;
+      const plat = platformOverride ?? effectiveSearchPlatform;
       if (!q) return;
 
       const seq = ++searchSeqRef.current;
@@ -88,7 +118,7 @@ function AppInner() {
       setSearchLoading(true);
       setSearchError(null);
       try {
-        const res = await api.search(q, plat);
+        const res = await api.search(q, plat, 1, 25, store.settings.appMode);
         if (seq !== searchSeqRef.current) return;
         setSearchResults(res.tracks);
       } catch (err) {
@@ -101,10 +131,48 @@ function AppInner() {
         }
       }
     },
-    [searchQuery, searchPlatform],
+    [searchQuery, effectiveSearchPlatform, store.settings.appMode],
   );
 
-  const { tab, setTab } = store;
+  const { tab, setTab, switchAppMode, pushToast, refreshStreamingAccounts, t } = store;
+
+  const handleSwitchMode = useCallback(
+    async (nextMode: AppMode) => {
+      searchSeqRef.current += 1;
+      setActiveCollection(null);
+      setSearchPlatform('all');
+      setSearchResults([]);
+      setHasSearched(false);
+      setSearchError(null);
+      setSearchLoading(false);
+      await switchAppMode(nextMode);
+    },
+    [switchAppMode],
+  );
+
+  const handleOpenLogin = useCallback((p: StreamingPlatform) => {
+    setLoginModalPlatform(p);
+  }, []);
+
+  const handleCloseLoginModal = useCallback(() => {
+    setLoginModalPlatform(null);
+  }, []);
+
+  const handleStreamingLoginSuccess = useCallback(
+    (account: StreamingAccountStatus, method: 'qr' | 'cookie') => {
+      setLoginModalPlatform(null);
+      pushToast(
+        t('streaming.loginSuccess', {
+          name: account.nickname || account.userId || account.platform,
+        }),
+        'info',
+      );
+      if (method === 'qr') {
+        void refreshStreamingAccounts();
+      }
+    },
+    [pushToast, refreshStreamingAccounts, t],
+  );
 
   const handleSelectTab = useCallback(
     (next: typeof tab) => {
@@ -177,13 +245,10 @@ function AppInner() {
     [store.downloads],
   );
 
-  const hasEnabledSearchPlugin = useMemo(
-    () => store.plugins.some((p) => p.enabled && p.capabilities.includes('search')),
-    [store.plugins],
+  const connectedAccounts = useMemo(
+    () => store.streamingAccounts.filter((a) => a.loggedIn).length,
+    [store.streamingAccounts],
   );
-
-  const effectiveSearchPlatform: Platform | 'all' =
-    searchPlatform === 'plugin' && !hasEnabledSearchPlugin ? 'all' : searchPlatform;
 
   const handlePrev = useCallback(() => {
     audioReactiveEngine.resumeIfSuspended();
@@ -211,22 +276,23 @@ function AppInner() {
           mode={store.settings.appMode}
           tab={store.tab}
           onSelect={handleSelectTab}
-          onSwitchMode={(m) => {
-            setActiveCollection(null);
-            void store.switchAppMode(m);
-          }}
+          onSwitchMode={(m) => void handleSwitchMode(m)}
           activeDownloads={activeDownloads}
           savedCount={store.saved.length}
           localCount={store.localTracks.length}
+          connectedAccounts={connectedAccounts}
           liquidGlassEnabled={store.settings.liquidGlassEnabled}
           t={store.t}
         />
 
         <div className="main-column">
           <TopBar
+            mode={store.settings.appMode}
             sources={store.sources}
+            connectedAccounts={connectedAccounts}
             appearance={store.settings.appearance}
             onResync={() => void store.resyncSources()}
+            onOpenLibrary={() => handleSelectTab('library')}
             onToggleTheme={store.cycleTheme}
             t={store.t}
           />
@@ -235,18 +301,21 @@ function AppInner() {
             <div ref={scrollContentRef} className="stage-inner">
               {store.player.status === 'failed' && store.player.failure && !store.detailOpen && (
                 <PlaybackErrorBanner
+                  mode={store.settings.appMode}
                   failure={store.player.failure}
                   track={store.player.track}
                   language={store.settings.language}
                   onRetry={handleRetry}
                   onResync={() => void store.resyncSources()}
                   onDownload={(tr) => void store.enqueueDownloads([tr])}
+                  onOpenLogin={handleOpenLogin}
                   t={store.t}
                 />
               )}
 
               {activeCollection ? (
                 <CollectionDetailView
+                  mode={store.settings.appMode}
                   collection={activeCollection.collection}
                   heroSharedKey={activeCollection.heroKey}
                   currentTrackId={currentTrackId}
@@ -260,8 +329,24 @@ function AppInner() {
                 />
               ) : (
                 <>
+                  {store.tab === 'library' && (
+                    <StreamingLibraryView
+                      accounts={store.streamingAccounts}
+                      currentTrackId={currentTrackId}
+                      savedIds={store.savedIds}
+                      liquidGlassEnabled={store.settings.liquidGlassEnabled}
+                      onOpenLogin={handleOpenLogin}
+                      onLogout={store.logoutStreamingAccount}
+                      onOpenCollection={handleOpenCollection}
+                      onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onToggleSave={(track) => void store.toggleSaveTrack(track)}
+                      t={store.t}
+                    />
+                  )}
+
                   {store.tab === 'discover' && (
                     <DiscoverView
+                      language={store.settings.language}
                       liquidGlassEnabled={store.settings.liquidGlassEnabled}
                       onOpenCollection={handleOpenCollection}
                       t={store.t}
@@ -302,7 +387,7 @@ function AppInner() {
                       currentTrackId={currentTrackId}
                       savedIds={store.savedIds}
                       hasPlugins={hasEnabledSearchPlugin}
-                      isStreamingMode={store.settings.appMode === 'streaming'}
+                      isStreamingMode={isStreamingMode}
                       inputRef={searchInputRef}
                       onQueryChange={setSearchQuery}
                       onPlatformChange={setSearchPlatform}
@@ -325,6 +410,7 @@ function AppInner() {
 
                   {store.tab === 'saved' && (
                     <SavedView
+                      mode={store.settings.appMode}
                       saved={store.saved}
                       currentTrackId={currentTrackId}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
@@ -343,11 +429,14 @@ function AppInner() {
                       sourceList={store.sourceList}
                       resolvers={store.resolvers}
                       plugins={store.plugins}
+                      streamingAccounts={store.streamingAccounts}
                       openApiUrl={store.openApiUrl}
                       openApiToken={store.openApiToken}
                       onUpdateSettings={store.updateSettings}
                       onChangePlayQuality={store.changePlayQuality}
-                      onSwitchMode={store.switchAppMode}
+                      onSwitchMode={handleSwitchMode}
+                      onOpenStreamingLogin={handleOpenLogin}
+                      onLogoutStreaming={store.logoutStreamingAccount}
                       onResyncSources={store.resyncSources}
                       onImportLxScript={store.importLxScript}
                       onToggleLxScript={store.toggleLxScript}
@@ -367,6 +456,7 @@ function AppInner() {
           </main>
 
           <PlayBar
+            mode={store.settings.appMode}
             player={store.player}
             progress={store.localProgress}
             duration={store.localDuration}
@@ -391,8 +481,21 @@ function AppInner() {
         <div ref={shellScrimRef} className="app-shell-recede-scrim" aria-hidden="true" />
       </div>
 
+      {loginModalPlatform && (
+        <StreamingLoginModal
+          key={loginModalPlatform}
+          platform={loginModalPlatform}
+          liquidGlassEnabled={store.settings.liquidGlassEnabled}
+          onClose={handleCloseLoginModal}
+          onSuccess={handleStreamingLoginSuccess}
+          onLoginCookie={store.loginStreamingCookie}
+          t={store.t}
+        />
+      )}
+
       {store.detailOpen && store.player.track && (
         <PlayDetailView
+          mode={store.settings.appMode}
           player={store.player}
           progress={store.localProgress}
           duration={store.localDuration}
@@ -416,6 +519,7 @@ function AppInner() {
           onDownload={(track) => void store.enqueueDownloads([track])}
           onRetry={handleRetry}
           onResync={() => void store.resyncSources()}
+          onOpenLogin={handleOpenLogin}
           t={store.t}
         />
       )}

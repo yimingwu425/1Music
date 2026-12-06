@@ -10,6 +10,7 @@ pub mod resolvers;
 pub mod security;
 pub mod sources;
 pub mod storage;
+pub mod streaming;
 pub mod sync_util;
 
 use crate::api::{build_router, AppState};
@@ -23,6 +24,7 @@ use crate::resolvers::ResolverManager;
 use crate::security::OpenApiSecurity;
 use crate::sources::SourceManager;
 use crate::storage::Storage;
+use crate::streaming::StreamingManager;
 use reqwest::Client;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -69,6 +71,7 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
     let resolvers = ResolverManager::new(storage.clone(), events_tx.clone());
     let plugins = PluginManager::new(storage.clone(), events_tx.clone());
     let local_library = LocalLibrary::new(storage.clone());
+    let streaming = StreamingManager::new(client.clone(), storage.clone(), events_tx.clone());
     let proxy = StreamProxy::new(client.clone());
     let player = PlayerManager::new(
         client.clone(),
@@ -77,6 +80,7 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
         resolvers.clone(),
         plugins.clone(),
         local_library.clone(),
+        streaming.clone(),
         proxy.clone(),
         events_tx.clone(),
     );
@@ -119,6 +123,7 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
         resolvers,
         plugins,
         local_library,
+        streaming,
         player,
         downloads,
         proxy,

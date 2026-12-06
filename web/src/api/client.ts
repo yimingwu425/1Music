@@ -1,7 +1,8 @@
 import type { Language } from '../i18n';
 
-export type Platform = 'kw' | 'kg' | 'tx' | 'wy' | 'mg' | 'local' | 'plugin';
+export type Platform = 'kw' | 'kg' | 'tx' | 'wy' | 'mg' | 'ytm' | 'local' | 'plugin';
 export type OnlinePlatform = 'kw' | 'kg' | 'tx' | 'wy' | 'mg';
+export type StreamingPlatform = 'wy' | 'tx' | 'ytm';
 export type Quality = 'flac24bit' | 'flac' | '320k' | '128k';
 export type Appearance = 'system' | 'light' | 'dark';
 export type AppMode = 'local' | 'streaming';
@@ -9,6 +10,38 @@ export type PlayStatus = 'idle' | 'resolving' | 'playing' | 'paused' | 'failed';
 export type PlayMode = 'listloop' | 'singleloop' | 'shuffle';
 export type DownloadStatus = 'waiting' | 'running' | 'tagging' | 'paused' | 'completed' | 'error';
 export type ResolverKind = 'meting' | 'chksz' | 'unm';
+
+export interface StreamingAccountStatus {
+  platform: StreamingPlatform;
+  loggedIn: boolean;
+  userId: string;
+  nickname: string;
+  avatarUrl?: string | null;
+  extraLabel: string;
+  loginMethod: string;
+  updatedAt: number;
+}
+
+export interface QrLoginSession {
+  sessionId: string;
+  platform: StreamingPlatform;
+  channel: string;
+  qrImageDataUrl: string;
+  qrUrl?: string | null;
+  expiresAt: number;
+}
+
+export interface QrPollResult {
+  status: 'waiting' | 'scanned' | 'authorized' | 'expired' | 'rejected' | string;
+  message: string;
+  account?: StreamingAccountStatus | null;
+}
+
+export interface StreamingLibraryOverview {
+  accounts: StreamingAccountStatus[];
+  playlists: CollectionSummary[];
+  dailySongs: Track[];
+}
 
 export interface QualityInfo {
   type: Quality;
@@ -206,6 +239,7 @@ export interface BootstrapResponse {
   sourceList?: SourceScriptSummary[];
   resolvers?: ResolverConfig[];
   plugins?: PluginSummary[];
+  streamingAccounts?: StreamingAccountStatus[];
   openApiUrl?: string | null;
   openApiToken?: string | null;
   version: string;
@@ -219,7 +253,8 @@ export type ServerEvent =
   | { type: 'settings'; payload: AppSettings }
   | { type: 'sources'; payload: SourceSyncSnapshot }
   | { type: 'resolvers_updated' }
-  | { type: 'plugins_updated' };
+  | { type: 'plugins_updated' }
+  | { type: 'accounts_updated' };
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -250,8 +285,9 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   bootstrap: () => jsonFetch<BootstrapResponse>('/api/bootstrap'),
-  search: (q: string, platform: Platform | 'all', page = 1, limit = 25) => {
+  search: (q: string, platform: Platform | 'all', page = 1, limit = 25, mode?: AppMode) => {
     const params = new URLSearchParams({ q, platform, page: String(page), limit: String(limit) });
+    if (mode) params.set('mode', mode);
     return jsonFetch<{ tracks: Track[] }>(`/api/search?${params.toString()}`);
   },
   listSaved: () => jsonFetch<{ tracks: Track[] }>('/api/saved'),
@@ -389,8 +425,44 @@ export const api = {
     jsonFetch<{ lines: string[] }>(`/api/plugins/${encodeURIComponent(id)}/diagnostics`),
   listLocalTracks: () => jsonFetch<{ tracks: Track[] }>('/api/local/tracks'),
   scanLocalTracks: () => jsonFetch<{ tracks: Track[] }>('/api/local/scan', { method: 'POST' }),
-  streamingDiscover: () => jsonFetch<DiscoverFeed>('/api/streaming/discover'),
-  streamingRankings: () => jsonFetch<{ rankings: CollectionSummary[] }>('/api/streaming/rankings'),
+  listStreamingAccounts: () =>
+    jsonFetch<{ accounts: StreamingAccountStatus[] }>('/api/streaming/accounts'),
+  startStreamingQr: (platform: StreamingPlatform, channel?: string) =>
+    jsonFetch<QrLoginSession>('/api/streaming/accounts/qr/start', {
+      method: 'POST',
+      body: JSON.stringify({ platform, channel }),
+    }),
+  pollStreamingQr: (sessionId: string) =>
+    jsonFetch<QrPollResult>(
+      `/api/streaming/accounts/qr/poll/${encodeURIComponent(sessionId)}`,
+    ),
+  loginStreamingCookie: (
+    platform: StreamingPlatform,
+    cookie: string,
+    visitorData?: string,
+    dataSyncId?: string,
+  ) =>
+    jsonFetch<{ ok: boolean; account: StreamingAccountStatus; accounts: StreamingAccountStatus[] }>(
+      '/api/streaming/accounts/cookie',
+      {
+        method: 'POST',
+        body: JSON.stringify({ platform, cookie, visitorData, dataSyncId }),
+      },
+    ),
+  logoutStreamingAccount: (platform: StreamingPlatform) =>
+    jsonFetch<{ ok: boolean; accounts: StreamingAccountStatus[] }>(
+      `/api/streaming/accounts/${encodeURIComponent(platform)}`,
+      { method: 'DELETE' },
+    ),
+  streamingLibrary: () => jsonFetch<StreamingLibraryOverview>('/api/streaming/library'),
+  streamingDiscover: (platform?: StreamingPlatform | 'all') => {
+    const qs = platform && platform !== 'all' ? `?platform=${encodeURIComponent(platform)}` : '';
+    return jsonFetch<DiscoverFeed>(`/api/streaming/discover${qs}`);
+  },
+  streamingRankings: (platform?: StreamingPlatform | 'all') => {
+    const qs = platform && platform !== 'all' ? `?platform=${encodeURIComponent(platform)}` : '';
+    return jsonFetch<{ rankings: CollectionSummary[] }>(`/api/streaming/rankings${qs}`);
+  },
   streamingCollectionDetail: (source: string, kind: string, id: string) =>
     jsonFetch<CollectionDetail>(
       `/api/streaming/collection/${encodeURIComponent(source)}/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
@@ -444,3 +516,19 @@ export function formatBytes(bytes: number): string {
   if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${bytes} B`;
 }
+
+export function safeQrDataUrl(url?: string | null): string | null {
+  if (!url) return null;
+  return /^data:image\/(png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(url) ? url : null;
+}
+
+export function safeRemoteImageUrl(url?: string | null): string | null {
+  if (!url) return null;
+  if (url.startsWith('/api/local/cover/')) return url;
+  return /^https?:\/\/.+/.test(url) ? url : null;
+}
+
+export function canDownloadTrack(track: Track, mode: AppMode): boolean {
+  return mode === 'local' && track.source !== 'ytm' && track.source !== 'local';
+}
+

@@ -1,7 +1,7 @@
 use crate::models::{
     now_millis, AppMode, AppSettings, AppSettingsPatch, Appearance, DownloadStatus, DownloadTask,
     Language, Platform, ResolverConfig, ResolverKind, SourceHealthRecord, SourceScriptRecord,
-    Track,
+    StreamingAccountStatus, StreamingPlatform, Track,
 };
 use crate::sync_util::MutexExt;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -17,6 +17,46 @@ pub struct StoredPluginRecord {
     pub archive_sha256: String,
     pub enabled: bool,
     pub updated_at: i64,
+}
+
+#[derive(Clone)]
+pub struct StoredStreamingAccount {
+    pub platform: StreamingPlatform,
+    pub cookie: String,
+    pub user_id: String,
+    pub nickname: String,
+    pub avatar_url: Option<String>,
+    pub extra_json: String,
+    pub extra_label: String,
+    pub login_method: String,
+    pub updated_at: i64,
+}
+
+impl std::fmt::Debug for StoredStreamingAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredStreamingAccount")
+            .field("platform", &self.platform)
+            .field("cookie", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("nickname", &self.nickname)
+            .field("login_method", &self.login_method)
+            .finish()
+    }
+}
+
+impl StoredStreamingAccount {
+    pub fn to_status(&self) -> StreamingAccountStatus {
+        StreamingAccountStatus {
+            platform: self.platform,
+            logged_in: !self.cookie.trim().is_empty(),
+            user_id: self.user_id.clone(),
+            nickname: self.nickname.clone(),
+            avatar_url: self.avatar_url.clone(),
+            extra_label: self.extra_label.clone(),
+            login_method: self.login_method.clone(),
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 pub struct Storage {
@@ -102,6 +142,17 @@ impl Storage {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (plugin_id, key)
             );
+            CREATE TABLE IF NOT EXISTS streaming_accounts (
+                platform TEXT PRIMARY KEY,
+                cookie TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                nickname TEXT NOT NULL,
+                avatar_url TEXT NOT NULL,
+                extra_json TEXT NOT NULL,
+                extra_label TEXT NOT NULL,
+                login_method TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
         // Safe forward migrations for existing databases created prior to v0.3
@@ -128,7 +179,18 @@ impl Storage {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            if let Some(parent) = db_path.parent() {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
             let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = db_path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = std::fs::set_permissions(
+                    PathBuf::from(sidecar),
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -880,6 +942,122 @@ impl Storage {
             params![plugin_id, key],
         )?;
         Ok(())
+    }
+
+    pub fn list_streaming_accounts(&self) -> Vec<StoredStreamingAccount> {
+        let conn = self.conn.lock_or_recover();
+        let mut stmt = match conn.prepare(
+            "SELECT platform, cookie, user_id, nickname, avatar_url, extra_json, extra_label, login_method, updated_at
+             FROM streaming_accounts",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |row| {
+            let plat_str: String = row.get(0)?;
+            let avatar: String = row.get(4)?;
+            Ok((
+                plat_str,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                avatar,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.ok())
+        .filter_map(
+            |(
+                p,
+                cookie,
+                user_id,
+                nickname,
+                avatar,
+                extra_json,
+                extra_label,
+                login_method,
+                updated_at,
+            )| {
+                let platform = StreamingPlatform::parse(&p)?;
+                Some(StoredStreamingAccount {
+                    platform,
+                    cookie,
+                    user_id,
+                    nickname,
+                    avatar_url: (!avatar.is_empty()).then_some(avatar),
+                    extra_json,
+                    extra_label,
+                    login_method,
+                    updated_at,
+                })
+            },
+        )
+        .collect()
+    }
+
+    pub fn get_streaming_account(
+        &self,
+        platform: StreamingPlatform,
+    ) -> Option<StoredStreamingAccount> {
+        let conn = self.conn.lock_or_recover();
+        conn.query_row(
+            "SELECT cookie, user_id, nickname, avatar_url, extra_json, extra_label, login_method, updated_at
+             FROM streaming_accounts WHERE platform = ?1",
+            params![platform.as_str()],
+            |row| {
+                let avatar: String = row.get(3)?;
+                Ok(StoredStreamingAccount {
+                    platform,
+                    cookie: row.get(0)?,
+                    user_id: row.get(1)?,
+                    nickname: row.get(2)?,
+                    avatar_url: (!avatar.is_empty()).then_some(avatar),
+                    extra_json: row.get(4)?,
+                    extra_label: row.get(5)?,
+                    login_method: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn upsert_streaming_account(&self, acc: &StoredStreamingAccount) -> rusqlite::Result<()> {
+        let conn = self.conn.lock_or_recover();
+        conn.execute(
+            "INSERT OR REPLACE INTO streaming_accounts
+             (platform, cookie, user_id, nickname, avatar_url, extra_json, extra_label, login_method, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                acc.platform.as_str(),
+                acc.cookie,
+                acc.user_id,
+                acc.nickname,
+                acc.avatar_url.as_deref().unwrap_or(""),
+                acc.extra_json,
+                acc.extra_label,
+                acc.login_method,
+                acc.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_streaming_account(&self, platform: StreamingPlatform) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock_or_recover();
+        let rows = conn.execute(
+            "DELETE FROM streaming_accounts WHERE platform = ?1",
+            params![platform.as_str()],
+        )?;
+        Ok(rows > 0)
     }
 }
 

@@ -12,12 +12,15 @@ import {
   type ServerEvent,
   type SourceScriptSummary,
   type SourceSyncSnapshot,
+  type StreamingAccountStatus,
+  type StreamingPlatform,
   type Track,
 } from '../api/client';
 import { translate, type Language, type TranslationKey } from '../i18n';
 import { audioReactiveEngine } from '../motion/audioReactive';
 
 export type NavTab =
+  | 'library'
   | 'discover'
   | 'rankings'
   | 'search'
@@ -31,6 +34,39 @@ export interface ToastItem {
   text: string;
   tone: 'info' | 'error';
 }
+
+const DEFAULT_STREAMING_ACCOUNTS: StreamingAccountStatus[] = [
+  {
+    platform: 'wy',
+    loggedIn: false,
+    userId: '',
+    nickname: '',
+    avatarUrl: null,
+    extraLabel: '',
+    loginMethod: '',
+    updatedAt: 0,
+  },
+  {
+    platform: 'tx',
+    loggedIn: false,
+    userId: '',
+    nickname: '',
+    avatarUrl: null,
+    extraLabel: '',
+    loginMethod: '',
+    updatedAt: 0,
+  },
+  {
+    platform: 'ytm',
+    loggedIn: false,
+    userId: '',
+    nickname: '',
+    avatarUrl: null,
+    extraLabel: '',
+    loginMethod: '',
+    updatedAt: 0,
+  },
+];
 
 const DEFAULT_PLAYER: PlayerSnapshot = {
   status: 'idle',
@@ -91,6 +127,9 @@ export function useAppStore() {
   const [sourceList, setSourceList] = useState<SourceScriptSummary[]>([]);
   const [resolvers, setResolvers] = useState<ResolverConfig[]>([]);
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
+  const [streamingAccounts, setStreamingAccounts] = useState<StreamingAccountStatus[]>(
+    DEFAULT_STREAMING_ACCOUNTS,
+  );
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
   const [localScanning, setLocalScanning] = useState(false);
   const [openApiUrl, setOpenApiUrl] = useState<string>('http://127.0.0.1:23330');
@@ -163,6 +202,15 @@ export function useAppStore() {
     }
   }, []);
 
+  const refreshStreamingAccounts = useCallback(async () => {
+    try {
+      const res = await api.listStreamingAccounts();
+      setStreamingAccounts(res.accounts);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const localScanSeqRef = useRef(0);
 
   const refreshLocalTracks = useCallback(
@@ -200,7 +248,7 @@ export function useAppStore() {
         setSettings(mergedSettings);
         applyThemeToDom(mergedSettings.appearance);
         if (mergedSettings.appMode === 'streaming') {
-          setTab('discover');
+          setTab((cur) => (cur === 'search' ? 'library' : cur));
         }
         setSaved(data.saved);
         setDownloads(data.downloads);
@@ -211,6 +259,7 @@ export function useAppStore() {
         if (data.sourceList) setSourceList(data.sourceList);
         if (data.resolvers) setResolvers(data.resolvers);
         if (data.plugins) setPlugins(data.plugins);
+        if (data.streamingAccounts) setStreamingAccounts(data.streamingAccounts);
         if (data.openApiUrl) setOpenApiUrl(data.openApiUrl);
         setOpenApiToken(data.openApiToken ?? null);
       })
@@ -261,9 +310,14 @@ export function useAppStore() {
             setSettings(merged);
             applyThemeToDom(merged.appearance);
             setTab((cur) => {
-              if (merged.appMode === 'streaming' && cur === 'local') return 'discover';
-              if (merged.appMode === 'local' && (cur === 'discover' || cur === 'rankings')) {
-                return 'local';
+              if (merged.appMode === 'streaming' && (cur === 'local' || cur === 'downloads')) {
+                return 'library';
+              }
+              if (
+                merged.appMode === 'local' &&
+                (cur === 'library' || cur === 'discover' || cur === 'rankings')
+              ) {
+                return 'search';
               }
               return cur;
             });
@@ -281,6 +335,9 @@ export function useAppStore() {
           case 'plugins_updated':
             void refreshPlugins();
             break;
+          case 'accounts_updated':
+            void refreshStreamingAccounts();
+            break;
         }
       } catch {
         // ignore malformed SSE
@@ -291,7 +348,14 @@ export function useAppStore() {
       cancelled = true;
       es.close();
     };
-  }, [pushToast, refreshSaved, refreshResolvers, refreshPlugins, refreshSourcesList]);
+  }, [
+    pushToast,
+    refreshSaved,
+    refreshResolvers,
+    refreshPlugins,
+    refreshSourcesList,
+    refreshStreamingAccounts,
+  ]);
 
   // HTMLAudioElement lifecycle, Web Audio reactive bridge & MediaSession sync
   useEffect(() => {
@@ -540,14 +604,45 @@ export function useAppStore() {
       const ok = await updateSettings({ appMode: mode }, false);
       if (!ok) return;
       if (mode === 'streaming') {
-        if (tab === 'local' || tab === 'search') setTab('discover');
+        if (tab === 'local' || tab === 'search' || tab === 'downloads') setTab('library');
         pushToast(t('mode.switchedToStreaming'));
       } else {
-        if (tab === 'discover' || tab === 'rankings') setTab('local');
+        if (tab === 'library' || tab === 'discover' || tab === 'rankings') setTab('search');
         pushToast(t('mode.switchedToLocal'));
       }
     },
     [settings.appMode, tab, updateSettings, pushToast, t],
+  );
+
+  const loginStreamingCookie = useCallback(
+    async (
+      platform: StreamingPlatform,
+      cookie: string,
+      visitorData?: string,
+      dataSyncId?: string,
+    ): Promise<StreamingAccountStatus> => {
+      const res = await api.loginStreamingCookie(platform, cookie, visitorData, dataSyncId);
+      setStreamingAccounts(res.accounts);
+      return res.account;
+    },
+    [],
+  );
+
+  const logoutStreamingAccount = useCallback(
+    async (platform: StreamingPlatform) => {
+      try {
+        const res = await api.logoutStreamingAccount(platform);
+        setStreamingAccounts(res.accounts);
+        pushToast(
+          t('streaming.logoutSuccess', {
+            platform: t(`streaming.platform.${platform}` as TranslationKey),
+          }),
+        );
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast, t],
   );
 
   const changePlayQuality = useCallback(
@@ -741,6 +836,10 @@ export function useAppStore() {
     togglePlugin,
     uninstallPlugin,
     setPluginCredential,
+    streamingAccounts,
+    refreshStreamingAccounts,
+    loginStreamingCookie,
+    logoutStreamingAccount,
     openApiUrl,
     openApiToken,
     detailOpen,

@@ -1,9 +1,17 @@
 import { useMemo, useState } from 'react';
 import { Download, Heart, Music, Play } from 'lucide-react';
-import { bestQuality, formatTime, qualityLabel, type Track } from '../api/client';
+import {
+  bestQuality,
+  canDownloadTrack,
+  formatTime,
+  qualityLabel,
+  type AppMode,
+  type Track,
+} from '../api/client';
 import type { TranslationKey } from '../i18n';
 
 export interface SavedViewProps {
+  mode: AppMode;
   saved: Track[];
   currentTrackId: string | null;
   onPlay: (track: Track, queue: Track[]) => void;
@@ -15,6 +23,7 @@ export interface SavedViewProps {
 }
 
 export function SavedView({
+  mode,
   saved,
   currentTrackId,
   onPlay,
@@ -37,6 +46,11 @@ export function SavedView({
     );
   }, [saved, filter]);
 
+  const downloadable = useMemo(
+    () => filtered.filter((track) => canDownloadTrack(track, mode)),
+    [filtered, mode],
+  );
+
   return (
     <section aria-label={t('saved.title')}>
       <div className="page-header">
@@ -52,17 +66,19 @@ export function SavedView({
               placeholder={t('saved.filterPlaceholder')}
               data-testid="saved-filter-input"
             />
-            <button
-              type="button"
-              className="btn-primary"
-              style={{ height: 36, padding: '0 16px' }}
-              disabled={filtered.length === 0}
-              onClick={() => onDownloadAll(filtered)}
-              data-testid="saved-download-all"
-            >
-              <Download size={14} strokeWidth={1.85} />
-              {t('saved.downloadAll')}
-            </button>
+            {mode === 'local' && (
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ height: 36, padding: '0 16px' }}
+                disabled={downloadable.length === 0}
+                onClick={() => onDownloadAll(downloadable)}
+                data-testid="saved-download-all"
+              >
+                <Download size={14} strokeWidth={1.85} />
+                {t('saved.downloadAll')}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -90,6 +106,7 @@ export function SavedView({
           {filtered.map((track) => {
             const isPlaying = currentTrackId === track.id;
             const best = bestQuality(track);
+            const allowDownload = canDownloadTrack(track, mode);
 
             return (
               <div
@@ -101,7 +118,12 @@ export function SavedView({
               >
                 <div className="track-cover">
                   {track.picUrl ? (
-                    <img src={track.picUrl} alt={track.name} loading="lazy" />
+                    <img
+                      src={track.picUrl}
+                      alt={track.name}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                    />
                   ) : (
                     <Music size={18} strokeWidth={1.6} />
                   )}
@@ -142,16 +164,18 @@ export function SavedView({
                   >
                     <Play size={15} strokeWidth={1.9} />
                   </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => onDownload(track)}
-                    title={t('track.download')}
-                    aria-label={t('track.download')}
-                    data-testid="track-download-btn"
-                  >
-                    <Download size={15} strokeWidth={1.75} />
-                  </button>
+                  {allowDownload && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onDownload(track)}
+                      title={t('track.download')}
+                      aria-label={t('track.download')}
+                      data-testid="track-download-btn"
+                    >
+                      <Download size={15} strokeWidth={1.75} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="icon-btn active"
