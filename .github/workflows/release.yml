@@ -214,19 +214,24 @@ jobs:
       - name: Prepare bilingual release notes
         run: |
           cat > release-notes.md <<'EOF'
-          ## 1Music v2 — Rust Core + Tauri v2
+          ## 1Music v0.3.0 — Dual Local/Streaming Modes, Third-Party Source Ecosystem & Motion Engine
 
-          下载优先、自动音源健康检测与故障切换、Apple Music 歌词体验的极简原生桌面音乐工作台（Rust Core + Tauri v2 + React/TS，遵循 1Product Design Language v3.1）。
+          本地离线曲库与流媒体双模式切换、完整第三方音源体系（HTTP 解析器 / 隔离沙箱 `.melox-plugin` 插件 / 自定义 LX 脚本）与 MeloX 级物理动效引擎的轻量原生桌面音乐应用（Rust Core + Tauri v2 + React/TS）。
 
-          > Lightweight native macOS desktop music workbench rewritten from the ground up with **Rust Core + Tauri v2 + React/TypeScript**.
+          > Lightweight native macOS desktop music app built with **Rust Core + Tauri v2 + React/TypeScript**, now featuring dual Local/Streaming modes, full third-party music source extensibility, and a GPU-accelerated physical motion suite.
 
           ### 核心升级 / Highlights
-          - **Rust Core + Tauri v2 原生重构 / Clean-Slate Architecture**: 彻底告别 Electron 与 Chromium，基于原生 macOS WKWebView 与 Rust 后端引擎重构，`.dmg` 安装包体积严格控制在 **25 MB 以内**，冷启动更快、常驻内存更低。
-          - **全新 1Product 折纸 `M` 图标 / Redesigned Origami `M` Icon**: 采用与 `1Paper` / `1Question` 同源的冷蓝四阶几何棱面设计语言（`#eef5ff` 柔角底盘 + 四阶蓝白折面）。
-          - **三仓库自动同步 + 音源健康检测与故障切换 / Auto-Sync & Source Health Failover**: 自动同步 `pdone/lx-music-source`、`guoyue2010/lxmusic-` 与 `wzh15802/lxmusic` 社区脚本，内置 QuickJS 沙箱与按 `(source, platform)` 维度的低频探活评分机制，自动剔除失效源/30 秒试听片段并在播放与下载时无缝故障切换。
-          - **下载优先无损引擎 / Download-First Lossless Engine**: 默认输出至 `~/Downloads/1Music`，自动按 `flac24bit → flac → 320k → 128k` 降级，4 路并发下载并使用 Rust `lofty` 原生嵌入高清封面、元数据标签与同步歌词。
-          - **极简三项设置 & 严格双语 / Minimalist 3-Setting UI & Bilingual**: 设置页精简为「下载目录 / 语言（中文 & English）/ 外观（跟随系统 / 浅色 / 深色）」三项核心控制，零冗余开关。
-          - **结构化播放失败反馈 / Explicit Playback Failure Feedback**: 彻底消除卡在 `00:00` 的静默失败，清晰展示失败原因与回退尝试轨迹，并提供一键重试、跨平台切源与直接下载恢复入口。
+          - **本地模式 ⇄ 流媒体模式双模式架构 / Dual Local & Streaming Modes**:
+            - **本地模式 (`Local`)**: 保留下载优先无损工作台，新增下载目录本地音频扫描（`lofty` 自动读取元数据/内嵌歌词/封面）与支持 HTTP `Range` 分片定位的离线直连播放；本地模式下优先播放已下载的本地文件。
+            - **流媒体模式 (`Streaming`)**: 切换至发现页（精选/热门歌单/官方榜单）、排行榜、歌单详情页与含第三方插件结果的全网聚合检索。
+          - **完整第三方音源生态 / Third-Party Source System**:
+            - **可配置 HTTP 解析器（Meting / CHKSZ / UNM `/match`）**: 零 Cookie 隔离、Singleflight 并发合并、正负缓存、60s 故障冷却、凭证脱敏与一键连通性测试。
+            - **原生 `.melox-plugin` 隔离沙箱插件**: 独立 `1music-core --plugin-worker` QuickJS 子进程（16 MiB 堆 / 256 KiB 栈 / 8s 看门狗）、公网 IP DNS 固定防 SSRF/重绑定代理、域名白名单、凭据保险库与受限 KV 存储。
+            - **增强型 LX Music 脚本管理**: 保留三仓库自动同步与健康度打分，新增本地 `.js` 导入、单脚本启停/删除以及 QuickJS 沙箱锁定。
+          - **全套 MeloX 物理动效与材质 / Full Physical Motion & Visual Engine**:
+            - WebGL2 音频响应流光背景（FFT 低频采样 + 封面四色量化）、Liquid Glass 液态玻璃材质与指针跟随光学焦点高光、可打断弹簧物理引擎与抛物线越界回弹。
+            - 一镜到底 FLIP 共享封面飞跃转场、播放详情页顶部拖拽跟手关闭 + App Shell 缩放下沉景深舞台、Apple Music 级联景深歌词扫光与防连点抖动播放/暂停形变按钮。
+          - **零新增外部依赖 & 体积严控 / Zero New External Dependencies**: `.dmg` 体积仍严格控制在 **25 MB 以内**。
 
           ### 下载说明 / Downloads
           - **macOS (Apple Silicon / M1–M4)**: `1Music-*-macOS-arm64.dmg`
