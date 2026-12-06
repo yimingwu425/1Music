@@ -2731,70 +2731,63 @@ button:disabled {
   color: var(--error-fg);
 }
 
-.streaming-cookie-form {
+.streaming-google-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-}
-
-.streaming-field-label {
-  display: block;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  margin-bottom: 4px;
-}
-
-.streaming-cookie-textarea {
-  width: 100%;
-  height: auto;
-  min-height: 92px;
-  padding: 10px 12px;
-  resize: vertical;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.streaming-cookie-hint {
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--muted);
-  line-height: 1.45;
-}
-
-.streaming-extra-fields {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-
-.streaming-extra-fields > div {
-  min-width: 0;
-}
-
-@media (max-width: 480px) {
-  .streaming-extra-fields {
-    grid-template-columns: 1fr;
-  }
-}
-
-.streaming-error-box {
-  padding: 9px 12px;
-  border-radius: 12px;
-  background: var(--error-bg);
-  border: 1px solid var(--error-border);
-  color: var(--error-fg);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
-.streaming-modal-actions {
-  display: flex;
   align-items: center;
-  justify-content: flex-end;
+  text-align: center;
+  gap: 16px;
+  padding: 12px 4px 6px;
+}
+
+.streaming-google-badge {
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--edge-specular);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 10px 26px rgb(0 0 0 / 0.18);
+  color: var(--text);
+}
+
+.streaming-google-g {
+  font-size: 30px;
+  font-weight: 750;
+  letter-spacing: -0.04em;
+  background: linear-gradient(135deg, #4285f4 0%, #ea4335 38%, #fbbc05 70%, #34a853 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.streaming-google-ok {
+  color: var(--success-fg);
+}
+
+.streaming-google-copy h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.streaming-google-copy p {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+  max-width: 340px;
+}
+
+.streaming-google-btn {
+  width: 100%;
+  height: 42px;
+  justify-content: center;
   gap: 8px;
-  margin-top: 4px;
+  font-size: 13.5px;
+  font-weight: 600;
 }
 
 

@@ -1,4 +1,4 @@
-name: Release 1Music v2 (macOS DMG)
+name: Release 1Music v2 (macOS Universal DMG)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional version label for DMG naming (e.g. v0.2.0)'
+        description: 'Optional version label for DMG naming (e.g. v0.5.0)'
         required: false
         default: ''
 
@@ -64,32 +64,24 @@ jobs:
           npm test
           npm run build
 
-  build-macos:
-    name: Build macOS DMG (${{ matrix.arch }})
+  build-macos-universal:
+    name: Build macOS Universal DMG (Apple Silicon + Intel)
     needs: [verify-core-and-web]
     runs-on: macos-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x64
-            target: x86_64-apple-darwin
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust stable (${{ matrix.target }})
+      - name: Setup Rust stable (arm64 + x64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.target }}
+          key: macos-universal-darwin
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -106,45 +98,61 @@ jobs:
           fi
           npm run build
 
-      - name: Build 1music-core release binary (${{ matrix.target }})
-        run: cargo build --release -p onemusic-core --target ${{ matrix.target }}
-
-      - name: Stage runtime bundle into desktop/runtime
+      - name: Build universal 1music-core release binary (arm64 + x64)
         run: |
+          cargo build --release -p onemusic-core --target aarch64-apple-darwin
+          cargo build --release -p onemusic-core --target x86_64-apple-darwin
+
           rm -rf desktop/runtime
           mkdir -p desktop/runtime/bin desktop/runtime/web
-          cp "target/${{ matrix.target }}/release/1music-core" desktop/runtime/bin/1music-core
+          lipo -create \
+            target/aarch64-apple-darwin/release/1music-core \
+            target/x86_64-apple-darwin/release/1music-core \
+            -output desktop/runtime/bin/1music-core
           chmod +x desktop/runtime/bin/1music-core
           cp -R web/dist desktop/runtime/web/dist
+
+          lipo -info desktop/runtime/bin/1music-core
           ls -lh desktop/runtime/bin/1music-core
 
-      - name: Build macOS bundle with Tauri CLI v2
+      - name: Build macOS Universal bundle with Tauri CLI v2
         working-directory: desktop
         env:
           CI: 'true'
         run: |
           npx --yes @tauri-apps/cli@2 build \
-            --target ${{ matrix.target }} \
+            --target universal-apple-darwin \
             --bundles app \
             --config tauri.bundle.conf.json
 
-      - name: Ad-hoc codesign and verify 1Music.app
+      - name: Verify Universal slices, ad-hoc codesign, and verify 1Music.app
         run: |
-          APP_PATH="target/${{ matrix.target }}/release/bundle/macos/1Music.app"
+          APP_PATH="target/universal-apple-darwin/release/bundle/macos/1Music.app"
           test -d "$APP_PATH"
+          test -f "$APP_PATH/Contents/MacOS/1music-desktop"
           test -f "$APP_PATH/Contents/Resources/runtime/bin/1music-core"
           test -f "$APP_PATH/Contents/Resources/runtime/web/dist/index.html"
+
+          # Verify both desktop shell and bundled core are fat Universal (arm64 + x86_64) binaries
+          DESKTOP_ARCHS=$(lipo -info "$APP_PATH/Contents/MacOS/1music-desktop")
+          CORE_ARCHS=$(lipo -info "$APP_PATH/Contents/Resources/runtime/bin/1music-core")
+          echo "Desktop binary: $DESKTOP_ARCHS"
+          echo "Core binary:    $CORE_ARCHS"
+          echo "$DESKTOP_ARCHS" | grep -q "arm64"
+          echo "$DESKTOP_ARCHS" | grep -q "x86_64"
+          echo "$CORE_ARCHS" | grep -q "arm64"
+          echo "$CORE_ARCHS" | grep -q "x86_64"
 
           # Explicitly ad-hoc sign bundled core binary before deep-signing the app bundle
           codesign --force --sign - "$APP_PATH/Contents/Resources/runtime/bin/1music-core"
           codesign --force --deep --sign - "$APP_PATH"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
-      - name: Package verified DMG and enforce < 25 MB budget
+      - name: Package verified Universal DMG and enforce < 25 MB budget
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          APP_PATH="target/${{ matrix.target }}/release/bundle/macos/1Music.app"
+          APP_PATH="target/universal-apple-darwin/release/bundle/macos/1Music.app"
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
@@ -155,13 +163,13 @@ jobs:
           fi
           VERSION="${TAG#v}"
 
-          STAGE_DIR="release-stage-${{ matrix.arch }}"
+          STAGE_DIR="release-stage-universal"
           rm -rf "$STAGE_DIR" release-artifacts
           mkdir -p "$STAGE_DIR" release-artifacts
           cp -R "$APP_PATH" "$STAGE_DIR/1Music.app"
           ln -s /Applications "$STAGE_DIR/Applications"
 
-          DMG_NAME="1Music-${VERSION}-macOS-${{ matrix.arch }}.dmg"
+          DMG_NAME="1Music-${VERSION}-macOS-universal.dmg"
           hdiutil create \
             -volname "1Music ${VERSION}" \
             -srcfolder "$STAGE_DIR" \
@@ -182,26 +190,25 @@ jobs:
 
           ls -lh release-artifacts/
 
-      - name: Upload macOS DMG artifact (${{ matrix.arch }})
+      - name: Upload macOS Universal DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: 1music-macos-dmg-${{ matrix.arch }}
+          name: 1music-macos-dmg-universal
           path: release-artifacts/*.dmg
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-macos]
+    needs: [build-macos-universal]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download macOS DMG artifacts
+      - name: Download macOS Universal DMG artifact
         uses: actions/download-artifact@v4
         with:
-          pattern: 1music-macos-dmg-*
-          merge-multiple: true
+          name: 1music-macos-dmg-universal
           path: release-dist
 
       - name: Generate SHA256SUMS.txt
@@ -214,31 +221,25 @@ jobs:
       - name: Prepare bilingual release notes
         run: |
           cat > release-notes.md <<'EOF'
-          ## 1Music v0.4.1 — NetEase PC EAPI QR Login Fix & Dual-Mode Streaming
+          ## 1Music v0.5.0 — macOS Universal Binary & Native Google Sign-In for YouTube Music
 
-          修复网易云音乐扫码登录触发「请切换其他登录方式或升级新版本再试」的问题，并优化登录弹窗标签布局。
+          全面升级为 **macOS Universal 通用安装包**（Apple Silicon M1–M4 + Intel 一包通吃），并彻底移除繁琐的手动 Cookie 导入，支持 **YouTube Music 原生唤起 Google 登录窗口** 与 **网易云 / QQ 音乐纯扫码登录**。
 
-          > Hotfix release upgrading NetEase Cloud Music QR login to the official desktop EAPI (`interfacepc.music.163.com`, `type=3`, stable PC client identity) and polishing the streaming login modal layout.
+          > Now shipped as a single **macOS Universal Binary DMG** (`arm64` + `x86_64`) with native **Sign in with Google** window for YouTube Music and clean QR-only login for NetEase Cloud Music & QQ Music — zero manual cookie pasting.
 
-          ### v0.4.1 修复 / Hotfixes
-          - **修复网易云音乐扫码登录风控拦截**：将 `/login/qrcode/unikey` 与 `/login/qrcode/client/login` 从旧版明文接口（`type=1`）升级为官方桌面端 EAPI 加密接口（`interfacepc.music.163.com/eapi/...`、`type=3`、`os=pc; appver=3.1.23.204814`、进程级稳定 `deviceId`、HTTPS 二维码链接及 AES-ECB 响应解密兜底），解决「请切换其他登录方式或升级新版本再试」报错。
-          - **优化登录弹窗 UI**：修复「扫码登录 / Cookie 导入」分段标签在小宽度下换行的问题。
-
-          ### 核心特性 / Highlights (v0.4.x)
-          - **流媒体模式（官方账号直连）/ Official Streaming Mode**:
-            - **网易云音乐 (`wy`)**: 内置纯 Rust SVG 二维码扫码登录 + `MUSIC_U` Cookie 登录，直接同步「我喜欢的音乐」、个人自建/收藏歌单、每日推荐歌曲，官方 EAPI 直连无损/高品音源与逐行/翻译歌词。
-            - **QQ 音乐 (`tx`)**: 支持 QQ 扫码、微信扫码与 Cookie 登录，自动完成 OAuth `musicu.fcg` 票据交换，直连个人收藏歌单、`CgiGetDiss` 歌单详情与 `UrlGetVkey` 官方音频流及歌词。
-            - **YouTube Music (`ytm`)**: 支持浏览器 Cookie（`SAPISID` / `__Secure-3PAPISID`）登录与 `SAPISIDHASH` 签名认证，同步个人 Liked Songs 与云端歌单，支持官方 `WEB_REMIX` 搜索与多客户端（`ANDROID_VR` / `IOS` / `WEB_REMIX`）自适应音频流播放。
-            - **专属「我的曲库」与官方发现/榜单/聚合检索**: 流媒体模式下严格屏蔽第三方解析源与非法离线下载入口，顶部栏与错误横幅均支持直达官方账号登录。
-          - **本地模式（第三方音源 & 本地无损曲库）/ Local Mode (Third-Party Sources & Offline Library)**:
-            - 完整保留并隔离第三方音源生态：LX Music 自定义脚本同步/导入、可配置 HTTP 解析器（Meting / CHKSZ / UNM）、`.melox-plugin` QuickJS 隔离沙箱插件，以及本地无损下载与 `Range` 分片离线曲库播放。
-          - **安全与协议加固 / Security & Protocol Hardening**:
-            - 会话凭据采用 SQLite `0o700`/`0o600` 本地权限保护与日志脱敏（`Debug` redaction），二维码轮询按会话加锁防 OAuth 竞态，OAuth 重定向域名严格白名单校验，音频代理区分官方 CDN 与第三方源 SSRF 防护。
-          - **零新增外部依赖 & 体积严控 / Zero New Dependencies**: 纯 Rust 内置 Reed-Solomon 二维码编码器，macOS `.dmg` 体积严格控制在 **25 MB 以内**。
+          ### v0.5.0 核心升级 / Highlights
+          - **macOS Universal 通用版本（不分 Intel / Apple Silicon）**:
+            - `1Music.app` 主壳与内嵌 `1music-core` 核心均以 `lipo` 合并为原生 `arm64 + x86_64` Universal 通用二进制，所有 Mac 只需下载同一个 `1Music-*-macOS-universal.dmg`，体积仍严格控制在 **25 MB 以内**。
+          - **全新登录体验（全面去除 Cookie 手动登录）**:
+            - **YouTube Music (`ytm`)**：点击「使用 Google 账号登录」直接唤起原生安全隔离的 Google 登录窗口，登录后自动捕获会话并同步「我喜欢的音乐」与个人歌单。
+            - **网易云音乐 (`wy`)**：采用桌面端 EAPI 加密协议（`type=3`）纯二维码扫码登录。
+            - **QQ 音乐 (`tx`)**：支持 QQ 扫码 / 微信扫码一键切换登录。
+          - **双模式架构 / Dual Modes**:
+            - **本地模式（第三方音源 & 本地无损曲库）**：LX Music 脚本、Meting/CHKSZ/UNM HTTP 解析器、`.melox-plugin` 隔离沙箱插件 + 本地无损下载与离线曲库。
+            - **流媒体模式（官方账号直连）**：网易云音乐 / QQ 音乐 / YouTube Music 官方直连播放、歌单同步、每日推荐与官方榜单。
 
           ### 下载说明 / Downloads
-          - **macOS (Apple Silicon / M1–M4)**: `1Music-*-macOS-arm64.dmg`
-          - **macOS (Intel)**: `1Music-*-macOS-x64.dmg`
+          - **macOS Universal (Apple Silicon M1–M4 & Intel)**: `1Music-*-macOS-universal.dmg`
           - **Checksums**: `SHA256SUMS.txt`
 
           ### 安装提示 / First Launch on macOS

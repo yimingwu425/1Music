@@ -453,18 +453,7 @@ describe('useAppStore', () => {
       plugins: [mockPlugin],
     });
 
-    vi.spyOn(api, 'loginStreamingCookie').mockResolvedValue({
-      ok: true,
-      account: {
-        platform: 'wy',
-        loggedIn: true,
-        userId: '12345',
-        nickname: '网易测试号',
-        avatarUrl: 'https://img.example.test/av.jpg',
-        extraLabel: '黑胶 VIP',
-        loginMethod: 'cookie',
-        updatedAt: 2000,
-      },
+    vi.spyOn(api, 'listStreamingAccounts').mockResolvedValue({
       accounts: [
         {
           platform: 'wy',
@@ -473,7 +462,7 @@ describe('useAppStore', () => {
           nickname: '网易测试号',
           avatarUrl: 'https://img.example.test/av.jpg',
           extraLabel: '黑胶 VIP',
-          loginMethod: 'cookie',
+          loginMethod: 'netease_qr',
           updatedAt: 2000,
         },
       ],
@@ -505,11 +494,11 @@ describe('useAppStore', () => {
     expect(result.current.settings.appMode).toBe('streaming');
     expect(result.current.tab).toBe('library');
 
-    // Logging into official NetEase account updates streamingAccounts state
+    // Refreshing official streaming accounts updates streamingAccounts state (after QR / Google login)
     await act(async () => {
-      await result.current.loginStreamingCookie('wy', 'MUSIC_U=testtoken');
+      await result.current.refreshStreamingAccounts();
     });
-    expect(api.loginStreamingCookie).toHaveBeenCalledWith('wy', 'MUSIC_U=testtoken', undefined, undefined);
+    expect(api.listStreamingAccounts).toHaveBeenCalled();
     expect(result.current.streamingAccounts[0].loggedIn).toBe(true);
     expect(result.current.streamingAccounts[0].nickname).toBe('网易测试号');
 

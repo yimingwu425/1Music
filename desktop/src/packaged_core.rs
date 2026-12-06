@@ -144,7 +144,10 @@ fn wait_for_ready_url(
     Err("Timed out waiting for 1music-core to become healthy".to_string())
 }
 
-pub fn start_or_resolve_core(app: &AppHandle) -> Result<(String, CoreHandle), String> {
+pub fn start_or_resolve_core(
+    app: &AppHandle,
+    bridge: Option<(&str, &str)>,
+) -> Result<(String, CoreHandle), String> {
     if let Ok(dev_url) = std::env::var("ONEMUSIC_DESKTOP_URL") {
         let trimmed = dev_url.trim();
         if !trimmed.is_empty() {
@@ -183,6 +186,11 @@ pub fn start_or_resolve_core(app: &AppHandle) -> Result<(String, CoreHandle), St
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+
+    if let Some((bridge_url, bridge_token)) = bridge {
+        cmd.env("ONEMUSIC_DESKTOP_BRIDGE_URL", bridge_url)
+            .env("ONEMUSIC_DESKTOP_BRIDGE_TOKEN", bridge_token);
+    }
 
     if let Some(dist) = find_web_dist(app) {
         cmd.arg("--web-dist").arg(dist);

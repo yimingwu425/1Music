@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod google_login;
 mod packaged_core;
 
 use packaged_core::{start_or_resolve_core, CoreHandle};
@@ -10,8 +11,13 @@ fn main() {
     let app = tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle();
-            let (base_url, core_handle) =
-                start_or_resolve_core(handle).map_err(|e| Box::<dyn std::error::Error>::from(e))?;
+            let bridge = google_login::start_bridge(handle.clone()).ok();
+            let bridge_ref = bridge
+                .as_ref()
+                .map(|(url, token)| (url.as_str(), token.as_str()));
+
+            let (base_url, core_handle) = start_or_resolve_core(handle, bridge_ref)
+                .map_err(|e| Box::<dyn std::error::Error>::from(e))?;
 
             app.manage(core_handle);
 
@@ -45,6 +51,7 @@ fn main() {
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+            google_login::close_active_login_window(app_handle);
             if let Some(core) = app_handle.try_state::<CoreHandle>() {
                 core.shutdown();
             }
