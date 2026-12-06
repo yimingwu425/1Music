@@ -167,6 +167,8 @@ mod tests {
             str_media_mid: None,
             song_id: None,
             lrc_url: None,
+            local_path: None,
+            plugin_id: None,
         };
         let lrc = LyricBundle {
             lyric: "[00:01.00]故事的小黄花".into(),

@@ -98,6 +98,8 @@ impl SourceManager {
                     init_error: s.init_error,
                     healthy_platforms,
                     avg_score,
+                    enabled: s.enabled,
+                    origin: s.origin,
                 }
             })
             .collect()
@@ -115,7 +117,12 @@ impl SourceManager {
         repos: Option<Vec<RepoSyncSummary>>,
     ) {
         let sandboxes = self.sandboxes.read_or_recover().clone();
-        let total_scripts = self.storage.list_source_scripts().len();
+        let total_scripts = self
+            .storage
+            .list_source_scripts()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .count();
         let (healthy_sources, healthy_by_platform) = self.health.count_healthy_summary(&sandboxes);
         {
             let mut snap = self.snapshot.write_or_recover();
@@ -136,7 +143,12 @@ impl SourceManager {
     }
 
     pub async fn load_cached_sandboxes(&self) {
-        let records = self.storage.list_source_scripts();
+        let records: Vec<_> = self
+            .storage
+            .list_source_scripts()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .collect();
         let total_records = records.len();
         let sem = Arc::new(Semaphore::new(6));
         let futs = records.into_iter().map(|rec| {
@@ -169,6 +181,84 @@ impl SourceManager {
             "loaded cached source sandboxes"
         );
         self.refresh_counts(None, None, None);
+    }
+
+    pub async fn import_custom_script(
+        &self,
+        filename: &str,
+        script: String,
+    ) -> Result<SourceScriptSummary, String> {
+        let trimmed = script.trim();
+        if trimmed.is_empty() {
+            return Err("Script content is empty".into());
+        }
+        if trimmed.len() > 2 * 1024 * 1024 {
+            return Err("Script exceeds 2 MiB limit".into());
+        }
+        let fallback_name = filename
+            .trim()
+            .trim_end_matches(".js")
+            .trim();
+        let fallback_name = if fallback_name.is_empty() {
+            "Custom LX Script"
+        } else {
+            fallback_name
+        };
+        let meta = crate::sources::sync::parse_script_header(trimmed, fallback_name);
+        let content_hash = crate::sources::sync::sha256_hex(trimmed);
+        let id = format!("custom_{}", &content_hash[..12]);
+        let record = crate::models::SourceScriptRecord {
+            id: id.clone(),
+            name: meta.name,
+            version: meta.version,
+            author: meta.author,
+            description: meta.description,
+            sync_repo: "local-import".into(),
+            sync_path: format!("custom/{id}.js"),
+            content_hash,
+            script: trimmed.to_string(),
+            updated_at: now_millis(),
+            declared_platforms: Vec::new(),
+            init_error: None,
+            enabled: true,
+            origin: "imported".into(),
+        };
+
+        // Validate script inside QuickJS sandbox before persisting
+        let sb = ScriptSandbox::load(record.clone(), self.client.clone()).await?;
+        let mut persisted = record;
+        persisted.declared_platforms = sb.declared_platforms();
+        self.storage
+            .upsert_source_script(&persisted)
+            .map_err(|e| e.to_string())?;
+        self.load_cached_sandboxes().await;
+
+        self.list_summaries()
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "Imported script could not be loaded".into())
+    }
+
+    pub async fn set_script_enabled(&self, id: &str, enabled: bool) -> Result<bool, String> {
+        let updated = self
+            .storage
+            .set_source_script_enabled(id, enabled)
+            .map_err(|e| e.to_string())?;
+        if updated {
+            self.load_cached_sandboxes().await;
+        }
+        Ok(updated)
+    }
+
+    pub async fn delete_script(&self, id: &str) -> Result<bool, String> {
+        let deleted = self
+            .storage
+            .delete_source_script(id)
+            .map_err(|e| e.to_string())?;
+        if deleted {
+            self.load_cached_sandboxes().await;
+        }
+        Ok(deleted)
     }
 
     pub async fn sync_and_probe(self: &Arc<Self>, force_probe: bool) -> SourceSyncSnapshot {

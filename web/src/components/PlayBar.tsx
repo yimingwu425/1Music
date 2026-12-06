@@ -1,12 +1,9 @@
 import {
   Download,
   Heart,
-  Loader2,
   Maximize2,
   MessageSquareQuote,
   Music,
-  Pause,
-  Play,
   SkipBack,
   SkipForward,
   Volume2,
@@ -14,6 +11,9 @@ import {
 } from 'lucide-react';
 import { formatTime, qualityLabel, type PlayerSnapshot, type Quality, type Track } from '../api/client';
 import type { TranslationKey } from '../i18n';
+import { useSharedArtwork } from '../motion/sharedArtworkStore';
+import { LiquidGlassSurface } from './LiquidGlass';
+import { PlayPauseMorphButton } from './PlayPauseMorphButton';
 import { QualityPopover } from './QualityPopover';
 import { ScrubBar } from './ScrubBar';
 
@@ -24,6 +24,8 @@ interface PlayBarProps {
   isSaved: boolean;
   playQuality: Quality;
   downloadQuality: Quality;
+  liquidGlassEnabled: boolean;
+  reduceMotion: boolean;
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
@@ -44,6 +46,8 @@ export function PlayBar({
   isSaved,
   playQuality,
   downloadQuality,
+  liquidGlassEnabled,
+  reduceMotion,
   onTogglePlay,
   onPrev,
   onNext,
@@ -56,16 +60,23 @@ export function PlayBar({
   onOpenDetail,
   t,
 }: PlayBarProps) {
+  const { registerAnchor, hiddenKeys } = useSharedArtwork();
   const track = player.track;
   if (!track) return null;
 
   const remaining = Math.max(0, duration - progress);
   const badgeText = qualityLabel(player.resolvedQuality ?? playQuality);
+  const coverHidden = hiddenKeys.has('mini-player-artwork');
 
   return (
     <div className="playbar-wrap">
-      <div className="playbar" data-testid="playbar">
-        {/* Left: Pure single-row transport controls */}
+      <LiquidGlassSurface
+        enabled={liquidGlassEnabled}
+        variant="bar"
+        className="playbar"
+        data-testid="playbar"
+      >
+        {/* Left: Pure single-row transport controls with MeloX morph play/pause */}
         <div className="playbar-transport">
           <button
             type="button"
@@ -76,21 +87,15 @@ export function PlayBar({
             <SkipBack size={16} strokeWidth={1.7} fill="currentColor" />
           </button>
 
-          <button
-            type="button"
+          <PlayPauseMorphButton
+            isPlaying={player.status === 'playing'}
+            isResolving={player.status === 'resolving'}
+            reduceMotion={reduceMotion}
+            size="bar"
             className="transport-btn primary"
             onClick={onTogglePlay}
-            aria-label={player.status === 'playing' ? 'Pause' : 'Play'}
-            data-testid="playbar-play-btn"
-          >
-            {player.status === 'resolving' ? (
-              <Loader2 size={18} strokeWidth={2.2} className="spin-icon" />
-            ) : player.status === 'playing' ? (
-              <Pause size={19} strokeWidth={1.7} fill="currentColor" />
-            ) : (
-              <Play size={19} strokeWidth={1.7} fill="currentColor" style={{ marginLeft: 1.5 }} />
-            )}
-          </button>
+            testId="playbar-play-btn"
+          />
 
           <button
             type="button"
@@ -102,7 +107,7 @@ export function PlayBar({
           </button>
         </div>
 
-        {/* Center: Frameless track info floating directly on the glass pill */}
+        {/* Center: Frameless track info floating directly on the liquid glass pill */}
         <button
           type="button"
           className="playbar-track-open"
@@ -113,7 +118,11 @@ export function PlayBar({
           title={t('player.openDetail')}
           data-testid="playbar-open-detail"
         >
-          <div className="playbar-cover">
+          <div
+            ref={(el) => registerAnchor('mini-player-artwork', el)}
+            className="playbar-cover"
+            style={{ opacity: coverHidden ? 0 : 1 }}
+          >
             {track.picUrl ? (
               <img src={track.picUrl} alt={track.name} />
             ) : (
@@ -216,7 +225,7 @@ export function PlayBar({
             onChange={onSeek}
           />
         </div>
-      </div>
+      </LiquidGlassSurface>
     </div>
   );
 }

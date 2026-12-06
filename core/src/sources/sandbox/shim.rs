@@ -369,5 +369,46 @@ pub(super) const LX_SHIM_JS: &str = r#"
       return JSON.stringify({ ok: false, error: msg });
     }
   };
+
+  // MeloX-style sandbox lockdown: block dynamic code execution and mask native bridge sources.
+  try {
+    globalThis.eval = function () {
+      throw new Error('eval is not available in 1Music LX sandbox');
+    };
+    const blockedFunctionCtor = new Proxy(Function.prototype.constructor, {
+      apply() {
+        throw new Error('Dynamic code execution is not allowed');
+      },
+      construct() {
+        throw new Error('Dynamic code execution is not allowed');
+      },
+    });
+    Object.defineProperty(Function.prototype, 'constructor', {
+      value: blockedFunctionCtor,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    globalThis.Function = blockedFunctionCtor;
+    const origToString = Function.prototype.toString;
+    Function.prototype.toString = function () {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(this, 'name');
+        const fnName = this && this.name ? this.name : '';
+        return desc && desc.configurable
+          ? origToString.apply(this)
+          : 'function ' + fnName + '() { [native code] }';
+      } catch (_) {
+        return 'function () { [native code] }';
+      }
+    };
+    Object.defineProperty(globalThis, 'lx', {
+      value: lx,
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    });
+    Object.freeze(globalThis.console);
+  } catch (_) {}
 })();
 "#;

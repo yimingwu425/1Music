@@ -145,6 +145,11 @@ fn parse_args() -> CoreConfig {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|a| a == "--plugin-worker") {
+        let code = onemusic_core::plugins::run_plugin_worker_cli();
+        std::process::exit(code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

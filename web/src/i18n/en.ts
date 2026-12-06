@@ -1,8 +1,18 @@
 import type { TranslationKey } from './zh-CN';
 
 export const en: Record<TranslationKey, string> = {
-  // Navigation (4 items only)
+  // Mode Switcher
+  'mode.switchLabel': 'Application Mode',
+  'mode.local': 'Local',
+  'mode.streaming': 'Streaming',
+  'mode.switchedToLocal': 'Switched to Local Mode (Download-first & Local Library)',
+  'mode.switchedToStreaming': 'Switched to Streaming Mode (Discover, Charts & Third-Party Sources)',
+
+  // Navigation
+  'nav.discover': 'Discover',
+  'nav.rankings': 'Charts',
   'nav.search': 'Search',
+  'nav.local': 'Local Library',
   'nav.downloads': 'Downloads',
   'nav.saved': 'Saved',
   'nav.settings': 'Settings',
@@ -18,6 +28,7 @@ export const en: Record<TranslationKey, string> = {
 
   // Search
   'search.heroTitle': 'Search & download lossless audio',
+  'search.streamingHeroTitle': 'Aggregated search & plugin catalogs',
   'search.placeholder': 'Search tracks, artists, or albums  ⌘K',
   'search.button': 'Search',
   'search.searching': 'Searching…',
@@ -27,10 +38,38 @@ export const en: Record<TranslationKey, string> = {
   'search.platform.tx': 'QQ',
   'search.platform.wy': 'NetEase',
   'search.platform.mg': 'Migu',
+  'search.platform.local': 'Local',
+  'search.platform.plugin': 'Plugin',
   'search.empty': 'No matching tracks found',
   'search.selectedCount': '{n} selected',
   'search.batchDownload': 'Download Lossless',
   'search.clearSelection': 'Clear',
+
+  // Local Library
+  'local.title': 'Local Library',
+  'local.subtitle': 'Offline lossless playback directly from your download folder',
+  'local.rescan': 'Rescan Folder',
+  'local.scanning': 'Scanning…',
+  'local.filterPlaceholder': 'Filter local tracks, artists, or albums…',
+  'local.emptyTitle': 'No local audio files found yet',
+  'local.emptyCta': 'Search & Download',
+  'local.scannedToast': 'Local library scanned: {n} track(s)',
+
+  // Streaming Discover / Rankings / Collection
+  'discover.title': 'Discover',
+  'discover.subtitle': 'Curated playlists, live charts, and installed plugin catalogs',
+  'discover.featured': 'Featured',
+  'discover.hotPlaylists': 'Popular Playlists',
+  'discover.topCharts': 'Top Charts',
+  'discover.pluginShelf': 'From Plugins',
+  'discover.loading': 'Loading discovery feed…',
+  'rankings.title': 'Charts',
+  'rankings.subtitle': 'Daily and weekly trending rankings',
+  'collection.back': 'Back',
+  'collection.playAll': 'Play All',
+  'collection.downloadAll': 'Download Lossless',
+  'collection.loading': 'Loading collection tracks…',
+  'collection.trackCount': '{n} tracks',
 
   // Track actions
   'track.play': 'Play',
@@ -71,8 +110,14 @@ export const en: Record<TranslationKey, string> = {
   'saved.emptyTitle': 'No saved tracks yet',
   'saved.emptyCta': 'Search Music',
 
-  // Settings (Strictly 3 interactive controls + quiet read-only footer)
+  // Settings
   'settings.title': 'Settings',
+  'settings.sectionGeneral': 'General & Mode',
+  'settings.sectionMotion': 'Motion & Visual Materials',
+  'settings.sectionResolvers': 'Third-Party HTTP Resolvers (Meting / CHKSZ / UNM)',
+  'settings.sectionLxSources': 'LX Music Custom Source Scripts',
+  'settings.sectionPlugins': 'Isolated Sandbox Plugins (.melox-plugin)',
+  'settings.appMode': 'Application Mode',
   'settings.downloadDir': 'Download Directory',
   'settings.savePath': 'Save',
   'settings.savedToast': 'Settings saved',
@@ -83,6 +128,31 @@ export const en: Record<TranslationKey, string> = {
   'settings.appearance.system': 'System',
   'settings.appearance.light': 'Light',
   'settings.appearance.dark': 'Dark',
+  'settings.liquidGlass': 'Liquid Glass Material',
+  'settings.flowingLight': 'WebGL2 Audio-Reactive Flowing Light',
+  'settings.reduceMotion': 'Reduce Motion',
+  'settings.playerTransitionMs': 'Player Transition Duration',
+  'settings.resolversEnable': 'Enable Third-Party HTTP Resolvers',
+  'settings.resolversHint': 'Fallback order: Meting → CHKSZ → UNM → Resolver Plugins → LX Scripts (cookie-free, 60s failure cooldown)',
+  'settings.resolverEndpoint': 'Endpoint URL',
+  'settings.resolverCredential': 'API Key / Auth (optional)',
+  'settings.resolverUnmServers': 'UNM Servers (comma-separated)',
+  'settings.resolverTestId': 'Test NetEase Song ID',
+  'settings.resolverTestBtn': 'Test Resolver',
+  'settings.resolverSaveBtn': 'Save Config',
+  'settings.resolverSaved': 'Saved {name} configuration',
+  'settings.lxImportBtn': 'Import Local .js Script',
+  'settings.lxImported': 'Imported LX script: {name}',
+  'settings.lxDeleted': 'Script removed',
+  'settings.lxOriginImported': 'Imported',
+  'settings.lxOriginSynced': 'Synced',
+  'settings.pluginInstallBtn': 'Install .melox-plugin Package',
+  'settings.pluginInstalled': 'Installed plugin: {name}',
+  'settings.pluginUninstalled': 'Plugin uninstalled',
+  'settings.pluginDiagnostics': 'Diagnostics',
+  'settings.pluginCredentialPlaceholder': 'Enter API Token (stored in host vault only)',
+  'settings.pluginSaveToken': 'Save Token',
+  'settings.pluginEmpty': 'No .melox-plugin packages installed. Plugins run in an isolated QuickJS subprocess (16 MiB cap / 8s kill watchdog / public-DNS SSRF guard).',
   'settings.footerSources': 'Auto-Synced Sources: {ready} healthy / {total} loaded',
   'settings.footerOpenApi': 'Local Open API: {url}',
   'settings.copyToken': 'Copy Token',
@@ -98,7 +168,7 @@ export const en: Record<TranslationKey, string> = {
   'player.resync': 'Resync Sources',
   'player.tryDownload': 'Download',
   'player.openDetail': 'Open Lyrics Stage',
-  'player.closeDetail': 'Close Lyrics Stage (Esc)',
+  'player.closeDetail': 'Close Lyrics Stage (Esc / Drag down)',
   'player.noLyrics': 'No synced lyrics available',
   'player.failedTitle': 'Playback failed',
 };

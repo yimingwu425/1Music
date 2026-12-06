@@ -158,6 +158,8 @@ pub async fn search(
             str_media_mid: None,
             song_id: None,
             lrc_url: None,
+            local_path: None,
+            plugin_id: None,
         });
     }
     Ok(tracks)

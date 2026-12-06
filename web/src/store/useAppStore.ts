@@ -1,18 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   api,
+  type AppMode,
   type AppSettings,
   type Appearance,
   type DownloadTask,
   type PlayerSnapshot,
+  type PluginSummary,
   type Quality,
+  type ResolverConfig,
   type ServerEvent,
+  type SourceScriptSummary,
   type SourceSyncSnapshot,
   type Track,
 } from '../api/client';
 import { translate, type Language, type TranslationKey } from '../i18n';
+import { audioReactiveEngine } from '../motion/audioReactive';
 
-export type NavTab = 'search' | 'downloads' | 'saved' | 'settings';
+export type NavTab =
+  | 'discover'
+  | 'rankings'
+  | 'search'
+  | 'local'
+  | 'downloads'
+  | 'saved'
+  | 'settings';
 
 export interface ToastItem {
   id: number;
@@ -40,12 +52,19 @@ const DEFAULT_SOURCES: SourceSyncSnapshot = {
   message: '',
 };
 
-const DEFAULT_SETTINGS: AppSettings = {
+export const DEFAULT_SETTINGS: AppSettings = {
   downloadDir: '',
   language: 'zh-CN',
   appearance: 'system',
   playQuality: '320k',
   downloadQuality: 'flac24bit',
+  appMode: 'local',
+  thirdPartyResolversEnabled: false,
+  thirdPartyMembershipOnly: false,
+  reduceMotion: false,
+  liquidGlassEnabled: true,
+  flowingLightEnabled: true,
+  playerTransitionMs: 460,
 };
 
 function applyThemeToDom(appearance: Appearance) {
@@ -69,6 +88,11 @@ export function useAppStore() {
   const [downloads, setDownloads] = useState<DownloadTask[]>([]);
   const [player, setPlayer] = useState<PlayerSnapshot>(DEFAULT_PLAYER);
   const [sources, setSources] = useState<SourceSyncSnapshot>(DEFAULT_SOURCES);
+  const [sourceList, setSourceList] = useState<SourceScriptSummary[]>([]);
+  const [resolvers, setResolvers] = useState<ResolverConfig[]>([]);
+  const [plugins, setPlugins] = useState<PluginSummary[]>([]);
+  const [localTracks, setLocalTracks] = useState<Track[]>([]);
+  const [localScanning, setLocalScanning] = useState(false);
   const [openApiUrl, setOpenApiUrl] = useState<string>('http://127.0.0.1:23330');
   const [openApiToken, setOpenApiToken] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
@@ -111,6 +135,49 @@ export function useAppStore() {
     }
   }, []);
 
+  const refreshResolvers = useCallback(async () => {
+    try {
+      const res = await api.listResolvers();
+      setResolvers(res.resolvers);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshPlugins = useCallback(async () => {
+    try {
+      const res = await api.listPlugins();
+      setPlugins(res.plugins);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshSourcesList = useCallback(async () => {
+    try {
+      const res = await api.listSources();
+      setSources(res.snapshot);
+      setSourceList(res.sources);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshLocalTracks = useCallback(async (forceScan = false) => {
+    setLocalScanning(true);
+    try {
+      const res = forceScan ? await api.scanLocalTracks() : await api.listLocalTracks();
+      setLocalTracks(res.tracks);
+      if (forceScan) {
+        pushToast(translate(langRef.current, 'local.scannedToast', { n: res.tracks.length }));
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLocalScanning(false);
+    }
+  }, [pushToast]);
+
   // Initial bootstrap + SSE connection
   useEffect(() => {
     let cancelled = false;
@@ -118,14 +185,21 @@ export function useAppStore() {
       .bootstrap()
       .then((data) => {
         if (cancelled) return;
-        setSettings(data.settings);
-        applyThemeToDom(data.settings.appearance);
+        const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS, ...data.settings };
+        setSettings(mergedSettings);
+        applyThemeToDom(mergedSettings.appearance);
+        if (mergedSettings.appMode === 'streaming') {
+          setTab('discover');
+        }
         setSaved(data.saved);
         setDownloads(data.downloads);
         setPlayer(data.player);
         setLocalProgress(data.player.progress || 0);
         setLocalDuration(data.player.duration || 0);
         setSources(data.sources);
+        if (data.sourceList) setSourceList(data.sourceList);
+        if (data.resolvers) setResolvers(data.resolvers);
+        if (data.plugins) setPlugins(data.plugins);
         if (data.openApiUrl) setOpenApiUrl(data.openApiUrl);
         setOpenApiToken(data.openApiToken ?? null);
       })
@@ -171,12 +245,20 @@ export function useAppStore() {
           case 'saved_updated':
             void refreshSaved();
             break;
-          case 'settings':
-            setSettings(event.payload);
-            applyThemeToDom(event.payload.appearance);
+          case 'settings': {
+            const merged: AppSettings = { ...DEFAULT_SETTINGS, ...event.payload };
+            setSettings(merged);
+            applyThemeToDom(merged.appearance);
             break;
+          }
           case 'sources':
             setSources(event.payload);
+            break;
+          case 'resolvers_updated':
+            void refreshResolvers();
+            break;
+          case 'plugins_updated':
+            void refreshPlugins();
             break;
         }
       } catch {
@@ -188,13 +270,15 @@ export function useAppStore() {
       cancelled = true;
       es.close();
     };
-  }, [pushToast, refreshSaved]);
+  }, [pushToast, refreshSaved, refreshResolvers, refreshPlugins]);
 
-  // HTMLAudioElement lifecycle & MediaSession sync
+  // HTMLAudioElement lifecycle, Web Audio reactive bridge & MediaSession sync
   useEffect(() => {
     const audio = new Audio();
     audio.preload = 'auto';
+    audio.crossOrigin = 'anonymous';
     audioRef.current = audio;
+    audioReactiveEngine.attach(audio);
 
     const onTimeUpdate = () => {
       const cur = audio.currentTime || 0;
@@ -258,8 +342,8 @@ export function useAppStore() {
       setLocalProgress(0);
       setLocalDuration(player.duration || 0);
       if (player.status === 'playing') {
+        audioReactiveEngine.resumeIfSuspended();
         void audio.play().catch((err) => {
-          // Autoplay block or decode failure: surface cleanly if not AbortError
           if (err?.name && err.name !== 'AbortError' && err.name !== 'NotAllowedError') {
             void api.reportDecodeError(String(err.message || err.name)).catch(() => {});
           }
@@ -270,6 +354,7 @@ export function useAppStore() {
       audio.pause();
       audio.removeAttribute('src');
     } else if (player.status === 'playing' && audio.paused && audio.src) {
+      audioReactiveEngine.resumeIfSuspended();
       void audio.play().catch(() => {});
     } else if (player.status !== 'playing' && !audio.paused) {
       audio.pause();
@@ -309,18 +394,23 @@ export function useAppStore() {
 
   const savedIds = new Set(saved.map((item) => item.id));
 
-  const playTrack = useCallback(async (track: Track, queue?: Track[]) => {
-    lastFailureIdRef.current = '';
-    try {
-      const snap = await api.playTrack(track, queue);
-      setPlayer(snap);
-    } catch (err) {
-      pushToast(String(err), 'error');
-    }
-  }, [pushToast]);
+  const playTrack = useCallback(
+    async (track: Track, queue?: Track[]) => {
+      lastFailureIdRef.current = '';
+      audioReactiveEngine.resumeIfSuspended();
+      try {
+        const snap = await api.playTrack(track, queue);
+        setPlayer(snap);
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast],
+  );
 
   const togglePlayPause = useCallback(async () => {
     if (!player.track) return;
+    audioReactiveEngine.resumeIfSuspended();
     if (player.status === 'failed') {
       await api.playerCommand('retry');
       return;
@@ -376,16 +466,33 @@ export function useAppStore() {
     async (patch: Partial<AppSettings>, notify = false) => {
       try {
         const updated = await api.updateSettings(patch);
-        setSettings(updated);
-        applyThemeToDom(updated.appearance);
+        const merged: AppSettings = { ...DEFAULT_SETTINGS, ...updated };
+        setSettings(merged);
+        applyThemeToDom(merged.appearance);
         if (notify) {
-          pushToast(translate(updated.language, 'settings.savedToast'));
+          pushToast(translate(merged.language, 'settings.savedToast'));
         }
       } catch (err) {
         pushToast(String(err), 'error');
       }
     },
     [pushToast],
+  );
+
+  const switchAppMode = useCallback(
+    async (mode: AppMode) => {
+      if (mode === settings.appMode) return;
+      await updateSettings({ appMode: mode }, false);
+      if (mode === 'streaming') {
+        if (tab === 'local') setTab('discover');
+        else if (tab === 'search') setTab('discover');
+        pushToast(t('mode.switchedToStreaming'));
+      } else {
+        if (tab === 'discover' || tab === 'rankings') setTab('local');
+        pushToast(t('mode.switchedToLocal'));
+      }
+    },
+    [settings.appMode, tab, updateSettings, pushToast, t],
   );
 
   const changePlayQuality = useCallback(
@@ -424,17 +531,89 @@ export function useAppStore() {
     try {
       const res = await api.syncSources();
       setSources(res.snapshot);
+      if (res.sources) setSourceList(res.sources);
       pushToast(t('sources.syncedToast', { n: res.snapshot.healthySources }));
     } catch (err) {
       pushToast(String(err), 'error');
     }
   }, [pushToast, t]);
 
+  const importLxScript = useCallback(
+    async (filename: string, script: string) => {
+      const res = await api.importLxScript(filename, script);
+      setSourceList(res.sources);
+      setSources(res.snapshot);
+      pushToast(t('settings.lxImported', { name: res.source.name }));
+    },
+    [pushToast, t],
+  );
+
+  const toggleLxScript = useCallback(
+    async (id: string, enabled: boolean) => {
+      const res = await api.toggleLxScript(id, enabled);
+      setSourceList(res.sources);
+      setSources(res.snapshot);
+    },
+    [],
+  );
+
+  const deleteLxScript = useCallback(
+    async (id: string) => {
+      const res = await api.deleteLxScript(id);
+      setSourceList(res.sources);
+      setSources(res.snapshot);
+      pushToast(t('settings.lxDeleted'));
+    },
+    [pushToast, t],
+  );
+
+  const saveResolverConfig = useCallback(
+    async (cfg: ResolverConfig) => {
+      const res = await api.updateResolver(cfg);
+      setResolvers(res.resolvers);
+      pushToast(t('settings.resolverSaved', { name: cfg.kind.toUpperCase() }));
+    },
+    [pushToast, t],
+  );
+
+  const installPluginArchive = useCallback(
+    async (archiveBase64: string) => {
+      const res = await api.installPlugin(archiveBase64);
+      setPlugins(res.plugins);
+      pushToast(t('settings.pluginInstalled', { name: res.plugin.name }));
+    },
+    [pushToast, t],
+  );
+
+  const togglePlugin = useCallback(async (id: string, enabled: boolean) => {
+    const res = await api.togglePlugin(id, enabled);
+    setPlugins(res.plugins);
+  }, []);
+
+  const uninstallPlugin = useCallback(
+    async (id: string) => {
+      const res = await api.uninstallPlugin(id);
+      setPlugins(res.plugins);
+      pushToast(t('settings.pluginUninstalled'));
+    },
+    [pushToast, t],
+  );
+
+  const setPluginCredential = useCallback(
+    async (id: string, token: string | null) => {
+      const res = await api.setPluginCredential(id, token);
+      setPlugins(res.plugins);
+      pushToast(t('settings.savedToast'));
+    },
+    [pushToast, t],
+  );
+
   return {
     tab,
     setTab,
     settings,
     updateSettings,
+    switchAppMode,
     changePlayQuality,
     changeDownloadQuality,
     cycleTheme,
@@ -443,6 +622,9 @@ export function useAppStore() {
     toggleSaveTrack,
     downloads,
     enqueueDownloads,
+    localTracks,
+    localScanning,
+    refreshLocalTracks,
     player,
     localProgress,
     localDuration: localDuration || player.duration || 0,
@@ -451,12 +633,25 @@ export function useAppStore() {
     seekTo,
     setVolume,
     sources,
+    sourceList,
     resyncSources,
+    refreshSourcesList,
+    importLxScript,
+    toggleLxScript,
+    deleteLxScript,
+    resolvers,
+    saveResolverConfig,
+    plugins,
+    installPluginArchive,
+    togglePlugin,
+    uninstallPlugin,
+    setPluginCredential,
     openApiUrl,
     openApiToken,
     detailOpen,
     setDetailOpen,
     toasts,
+    pushToast,
     t,
   };
 }

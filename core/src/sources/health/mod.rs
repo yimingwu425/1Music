@@ -310,6 +310,8 @@ send(EVENT_NAMES.inited, {{ status: true, sources: {{ kw: {{ actions: ['musicUrl
             updated_at: now_millis(),
             declared_platforms: vec![Platform::Kw],
             init_error: None,
+            enabled: true,
+            origin: "synced".into(),
         };
 
         let sb_bad = ScriptSandbox::load(mk_rec("s_bad", "BadSource", bad_script), client.clone())
@@ -344,6 +346,8 @@ send(EVENT_NAMES.inited, {{ status: true, sources: {{ kw: {{ actions: ['musicUrl
             str_media_mid: None,
             song_id: None,
             lrc_url: None,
+            local_path: None,
+            plugin_id: None,
         };
 
         let resolved = engine

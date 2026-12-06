@@ -9,9 +9,12 @@ pub enum Platform {
     Tx,
     Wy,
     Mg,
+    Local,
+    Plugin,
 }
 
 impl Platform {
+    /// Built-in online search platforms used by aggregate search and cross-platform failover.
     pub const ALL: [Platform; 5] = [
         Platform::Kw,
         Platform::Kg,
@@ -20,6 +23,13 @@ impl Platform {
         Platform::Mg,
     ];
 
+    pub fn is_built_in_online(&self) -> bool {
+        matches!(
+            self,
+            Platform::Kw | Platform::Kg | Platform::Tx | Platform::Wy | Platform::Mg
+        )
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Platform::Kw => "kw",
@@ -27,6 +37,8 @@ impl Platform {
             Platform::Tx => "tx",
             Platform::Wy => "wy",
             Platform::Mg => "mg",
+            Platform::Local => "local",
+            Platform::Plugin => "plugin",
         }
     }
 
@@ -37,6 +49,8 @@ impl Platform {
             "tx" => Some(Platform::Tx),
             "wy" => Some(Platform::Wy),
             "mg" => Some(Platform::Mg),
+            "local" => Some(Platform::Local),
+            "plugin" => Some(Platform::Plugin),
             _ => None,
         }
     }
@@ -131,6 +145,10 @@ pub struct Track {
     pub song_id: Option<String>,
     #[serde(default)]
     pub lrc_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
 }
 
 impl Track {
@@ -271,12 +289,32 @@ pub enum Appearance {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    #[default]
+    Local,
+    Streaming,
+}
+
 fn default_play_quality() -> Quality {
     Quality::Mp3320k
 }
 
 fn default_download_quality() -> Quality {
     Quality::Flac24Bit
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_player_transition_ms() -> u32 {
+    460
+}
+
+fn default_script_origin() -> String {
+    "synced".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,9 +327,23 @@ pub struct AppSettings {
     pub play_quality: Quality,
     #[serde(default = "default_download_quality")]
     pub download_quality: Quality,
+    #[serde(default)]
+    pub app_mode: AppMode,
+    #[serde(default)]
+    pub third_party_resolvers_enabled: bool,
+    #[serde(default)]
+    pub third_party_membership_only: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default = "default_true")]
+    pub liquid_glass_enabled: bool,
+    #[serde(default = "default_true")]
+    pub flowing_light_enabled: bool,
+    #[serde(default = "default_player_transition_ms")]
+    pub player_transition_ms: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettingsPatch {
     pub download_dir: Option<String>,
@@ -299,6 +351,13 @@ pub struct AppSettingsPatch {
     pub appearance: Option<Appearance>,
     pub play_quality: Option<Quality>,
     pub download_quality: Option<Quality>,
+    pub app_mode: Option<AppMode>,
+    pub third_party_resolvers_enabled: Option<bool>,
+    pub third_party_membership_only: Option<bool>,
+    pub reduce_motion: Option<bool>,
+    pub liquid_glass_enabled: Option<bool>,
+    pub flowing_light_enabled: Option<bool>,
+    pub player_transition_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +377,10 @@ pub struct SourceScriptRecord {
     pub declared_platforms: Vec<Platform>,
     #[serde(default)]
     pub init_error: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_script_origin")]
+    pub origin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,6 +396,10 @@ pub struct SourceScriptSummary {
     pub init_error: Option<String>,
     pub healthy_platforms: Vec<Platform>,
     pub avg_score: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_script_origin")]
+    pub origin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +561,153 @@ pub struct DownloadTask {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResolverKind {
+    Meting,
+    Chksz,
+    Unm,
+}
+
+impl ResolverKind {
+    pub const ALL: [ResolverKind; 3] = [
+        ResolverKind::Meting,
+        ResolverKind::Chksz,
+        ResolverKind::Unm,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ResolverKind::Meting => "meting",
+            ResolverKind::Chksz => "chksz",
+            ResolverKind::Unm => "unm",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ResolverKind::Meting => "Meting",
+            ResolverKind::Chksz => "CHKSZ",
+            ResolverKind::Unm => "UNM",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "meting" => Some(ResolverKind::Meting),
+            "chksz" => Some(ResolverKind::Chksz),
+            "unm" => Some(ResolverKind::Unm),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolverConfig {
+    pub kind: ResolverKind,
+    pub enabled: bool,
+    pub endpoint: String,
+    #[serde(default)]
+    pub credential: String,
+    #[serde(default)]
+    pub unm_servers: String,
+}
+
+impl ResolverConfig {
+    pub fn default_for(kind: ResolverKind) -> Self {
+        match kind {
+            ResolverKind::Meting => Self {
+                kind,
+                enabled: false,
+                endpoint: String::new(),
+                credential: String::new(),
+                unm_servers: String::new(),
+            },
+            ResolverKind::Chksz => Self {
+                kind,
+                enabled: false,
+                endpoint: "https://api.chksz.com".to_string(),
+                credential: String::new(),
+                unm_servers: String::new(),
+            },
+            ResolverKind::Unm => Self {
+                kind,
+                enabled: false,
+                endpoint: String::new(),
+                credential: String::new(),
+                unm_servers: "kuwo,kugou,qq,migu".to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolverTestResult {
+    pub ok: bool,
+    pub url: Option<String>,
+    pub http_status: Option<u16>,
+    pub content_type: Option<String>,
+    pub response_body: Option<String>,
+    pub response_truncated: bool,
+    pub request_error: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    pub api_version: u32,
+    pub capabilities: Vec<String>,
+    pub network_domains: Vec<String>,
+    pub has_auth: bool,
+    pub auth_type: Option<String>,
+    pub has_credential: bool,
+    pub enabled: bool,
+    pub status: String, // "disabled" | "enabled" | "failed"
+    pub error: Option<String>,
+    pub archive_sha256: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionSummary {
+    pub id: String,
+    pub source: String, // "wy" | "plugin:..."
+    pub kind: String,   // "playlist" | "ranking" | "album"
+    pub title: String,
+    pub subtitle: String,
+    pub cover_url: Option<String>,
+    pub track_count: Option<u32>,
+    pub play_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionDetail {
+    pub summary: CollectionSummary,
+    pub description: String,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoverFeed {
+    pub featured: Vec<CollectionSummary>,
+    pub playlists: Vec<CollectionSummary>,
+    pub rankings: Vec<CollectionSummary>,
+    pub plugin_collections: Vec<CollectionSummary>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ServerEvent {
@@ -503,6 +717,8 @@ pub enum ServerEvent {
     SavedUpdated { count: usize },
     Settings(AppSettings),
     Sources(SourceSyncSnapshot),
+    ResolversUpdated,
+    PluginsUpdated,
 }
 
 pub fn format_play_time(secs: f64) -> String {

@@ -1,15 +1,19 @@
 pub mod proxy;
 
+use crate::local_library::LocalLibrary;
 use crate::models::{
-    AttemptTrace, FailureCode, LyricBundle, PlayMode, PlayStatus, PlaybackFailure, PlayerSnapshot,
-    Quality, ServerEvent, Track,
+    AppMode, AttemptTrace, FailureCode, LyricBundle, Platform, PlayMode, PlayStatus,
+    PlaybackFailure, PlayerSnapshot, Quality, ServerEvent, Track,
 };
 use crate::platforms;
 use crate::player::proxy::StreamProxy;
+use crate::plugins::PluginManager;
+use crate::resolvers::ResolverManager;
 use crate::sources::SourceManager;
 use crate::storage::Storage;
 use crate::sync_util::RwLockExt;
 use reqwest::Client;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock,
@@ -20,6 +24,9 @@ pub struct PlayerManager {
     client: Client,
     storage: Arc<Storage>,
     sources: Arc<SourceManager>,
+    resolvers: Arc<ResolverManager>,
+    plugins: Arc<PluginManager>,
+    local_library: Arc<LocalLibrary>,
     proxy: Arc<StreamProxy>,
     events: broadcast::Sender<ServerEvent>,
     state: RwLock<PlayerSnapshot>,
@@ -28,10 +35,14 @@ pub struct PlayerManager {
 }
 
 impl PlayerManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Client,
         storage: Arc<Storage>,
         sources: Arc<SourceManager>,
+        resolvers: Arc<ResolverManager>,
+        plugins: Arc<PluginManager>,
+        local_library: Arc<LocalLibrary>,
         proxy: Arc<StreamProxy>,
         events: broadcast::Sender<ServerEvent>,
     ) -> Arc<Self> {
@@ -39,6 +50,9 @@ impl PlayerManager {
             client,
             storage,
             sources,
+            resolvers,
+            plugins,
+            local_library,
             proxy,
             events,
             state: RwLock::new(PlayerSnapshot::default()),
@@ -54,6 +68,16 @@ impl PlayerManager {
     fn broadcast_state(&self) {
         let snap = self.snapshot();
         let _ = self.events.send(ServerEvent::Player(snap));
+    }
+
+    fn update_resolving_label(&self, seq: u64, label: &str) {
+        if self.play_seq.load(Ordering::SeqCst) == seq {
+            {
+                let mut st = self.state.write_or_recover();
+                st.resolving_source = Some(label.to_string());
+            }
+            self.broadcast_state();
+        }
     }
 
     pub async fn play_track(
@@ -103,14 +127,24 @@ impl PlayerManager {
         }
         self.broadcast_state();
 
-        // Spawn parallel lyric + cover enrichment so PlayDetail has lyrics ready immediately
+        // Spawn parallel lyric + cover enrichment
         let lyric_self = self.clone();
         let lyric_track = track.clone();
         tokio::spawn(async move {
-            let (lyric, pic) = tokio::join!(
-                platforms::fetch_lyric(&lyric_self.client, &lyric_track),
-                platforms::fetch_pic(&lyric_self.client, &lyric_track)
-            );
+            let (lyric, pic) = match lyric_track.source {
+                Platform::Local => (
+                    lyric_self
+                        .local_library
+                        .get_lyrics(&lyric_track.id)
+                        .unwrap_or_default(),
+                    None,
+                ),
+                Platform::Plugin => (lyric_self.plugins.fetch_lyrics(&lyric_track).await, None),
+                _ => tokio::join!(
+                    platforms::fetch_lyric(&lyric_self.client, &lyric_track),
+                    platforms::fetch_pic(&lyric_self.client, &lyric_track)
+                ),
+            };
             if lyric_self.play_seq.load(Ordering::SeqCst) != seq {
                 return;
             }
@@ -126,19 +160,163 @@ impl PlayerManager {
             lyric_self.broadcast_state();
         });
 
-        // Resolve audio URL with health scoring + automatic cross-platform failover
-        let quality = preferred_quality.unwrap_or_else(|| self.storage.get_settings().play_quality);
+        let settings = self.storage.get_settings();
+        let quality = preferred_quality.unwrap_or(settings.play_quality);
+
+        // Stage 0: Direct local file playback (always for Platform::Local, or in Local mode if already downloaded)
+        let local_candidate: Option<PathBuf> = if track.source == Platform::Local {
+            track
+                .local_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(|| self.local_library.get_path(&track.id))
+        } else if settings.app_mode == AppMode::Local && preferred_quality.is_none() {
+            self.storage.find_completed_download_path(&track.id)
+        } else {
+            None
+        };
+
+        if let Some(local_path) = local_candidate {
+            let token = self.proxy.register_local_file(local_path.clone());
+            let q = if local_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("flac"))
+                .unwrap_or(false)
+            {
+                Quality::Flac
+            } else {
+                Quality::Mp3320k
+            };
+            if self.play_seq.load(Ordering::SeqCst) != seq {
+                return self.snapshot();
+            }
+            {
+                let mut st = self.state.write_or_recover();
+                st.status = PlayStatus::Playing;
+                st.resolving_source = None;
+                st.resolved_source_name = Some("Local File".into());
+                st.resolved_quality = Some(q);
+                st.stream_url = Some(format!("/api/stream/{token}"));
+                st.failure = None;
+            }
+            self.broadcast_state();
+            return self.snapshot();
+        }
+
+        // Stage 1: Plugin-owned tracks stay strictly inside their own plugin boundary (never leak to built-in/LX)
+        if track.source == Platform::Plugin {
+            self.update_resolving_label(seq, track.plugin_id.as_deref().unwrap_or("Plugin"));
+            match self.plugins.resolve_playback(&track, quality).await {
+                Ok(res) => {
+                    if self.play_seq.load(Ordering::SeqCst) != seq {
+                        return self.snapshot();
+                    }
+                    let token = self.proxy.register_with_headers(res.url, None, None, res.headers);
+                    {
+                        let mut st = self.state.write_or_recover();
+                        st.status = PlayStatus::Playing;
+                        st.resolving_source = None;
+                        st.resolved_source_name = Some(res.source_label);
+                        st.resolved_quality = Some(res.quality);
+                        st.stream_url = Some(format!("/api/stream/{token}"));
+                        st.failure = None;
+                    }
+                    self.broadcast_state();
+                    return self.snapshot();
+                }
+                Err(err) => {
+                    if self.play_seq.load(Ordering::SeqCst) != seq {
+                        return self.snapshot();
+                    }
+                    {
+                        let mut st = self.state.write_or_recover();
+                        st.status = PlayStatus::Failed;
+                        st.resolving_source = None;
+                        st.stream_url = None;
+                        st.failure = Some(PlaybackFailure {
+                            code: FailureCode::AllSourcesFailed,
+                            summary: format!("插件解析失败：{err}"),
+                            summary_en: format!("Plugin playback failed: {err}"),
+                            attempts: vec![AttemptTrace {
+                                source_name: track
+                                    .plugin_id
+                                    .clone()
+                                    .unwrap_or_else(|| "plugin".into()),
+                                platform: Platform::Plugin,
+                                quality,
+                                failure_kind: FailureCode::AllSourcesFailed,
+                                http_status: None,
+                                detail: err,
+                            }],
+                            actions: vec!["retry".into()],
+                        });
+                    }
+                    self.broadcast_state();
+                    return self.snapshot();
+                }
+            }
+        }
+
+        // Stage 2: MeloX third-party fallback chain for built-in online tracks:
+        // Configured Meting → CHKSZ → UNM → Resolver-capable plugins → Health-ranked LX scripts
+        let notify_resolver = self.clone();
+        if let Some(tp) = self
+            .resolvers
+            .resolve(&track, quality, move |label| {
+                notify_resolver.update_resolving_label(seq, label);
+            })
+            .await
+        {
+            if self.play_seq.load(Ordering::SeqCst) != seq {
+                return self.snapshot();
+            }
+            let token = self.proxy.register(tp.url, None, None);
+            {
+                let mut st = self.state.write_or_recover();
+                st.status = PlayStatus::Playing;
+                st.resolving_source = None;
+                st.resolved_source_name = Some(tp.source_label);
+                st.resolved_quality = Some(tp.quality);
+                st.stream_url = Some(format!("/api/stream/{token}"));
+                st.failure = None;
+            }
+            self.broadcast_state();
+            return self.snapshot();
+        }
+
+        let notify_plugin_fb = self.clone();
+        if let Some(pfb) = self
+            .plugins
+            .resolve_fallback(&track, quality, move |label| {
+                notify_plugin_fb.update_resolving_label(seq, label);
+            })
+            .await
+        {
+            if self.play_seq.load(Ordering::SeqCst) != seq {
+                return self.snapshot();
+            }
+            let token = self.proxy.register_with_headers(pfb.url, None, None, pfb.headers);
+            {
+                let mut st = self.state.write_or_recover();
+                st.status = PlayStatus::Playing;
+                st.resolving_source = None;
+                st.resolved_source_name = Some(pfb.source_label);
+                st.resolved_quality = Some(pfb.quality);
+                st.stream_url = Some(format!("/api/stream/{token}"));
+                st.failure = None;
+            }
+            self.broadcast_state();
+            return self.snapshot();
+        }
+
+        // Stage 3: Health-ranked LX scripts + cross-platform failover
         let notify_self = self.clone();
         let resolved = self
             .sources
             .resolve_audio(&track, quality, true, move |source_name| {
-                if notify_self.play_seq.load(Ordering::SeqCst) == seq {
-                    {
-                        let mut st = notify_self.state.write_or_recover();
-                        st.resolving_source = Some(source_name.to_string());
-                    }
-                    notify_self.broadcast_state();
-                }
+                notify_self.update_resolving_label(seq, source_name);
             })
             .await;
 

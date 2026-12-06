@@ -1,19 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, type Platform, type Track } from './api/client';
+import { api, type CollectionSummary, type Platform, type Track } from './api/client';
+import { LiquidGlassFilters } from './components/LiquidGlass';
 import { PlayBar } from './components/PlayBar';
 import { PlaybackErrorBanner } from './components/PlaybackErrorBanner';
 import { Sidebar } from './components/Sidebar';
 import { ToastStack } from './components/ToastStack';
 import { TopBar } from './components/TopBar';
+import { SharedArtworkProvider } from './motion/SharedArtworkContext';
+import { useSharedArtwork } from './motion/sharedArtworkStore';
+import { useOverScroll } from './motion/useOverScroll';
 import { useAppStore } from './store/useAppStore';
+import { CollectionDetailView } from './views/CollectionDetailView';
+import { DiscoverView } from './views/DiscoverView';
 import { DownloadView } from './views/DownloadView';
+import { LocalLibraryView } from './views/LocalLibraryView';
 import { PlayDetailView } from './views/PlayDetailView';
+import { RankingsView } from './views/RankingsView';
 import { SavedView } from './views/SavedView';
 import { SearchView } from './views/SearchView';
 import { SettingsView } from './views/SettingsView';
 
-export function App() {
+function AppInner() {
   const store = useAppStore();
+  const { flyArtwork } = useSharedArtwork();
 
   // Persistent search state preserved across tab switches
   const [searchQuery, setSearchQuery] = useState('');
@@ -24,6 +33,48 @@ export function App() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const searchSeqRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Active streaming collection detail (playlist / chart) with FLIP return anchor
+  const [activeCollection, setActiveCollection] = useState<{
+    collection: CollectionSummary;
+    fromKey: string;
+    heroKey: string;
+  } | null>(null);
+
+  // Background App Shell recede stage (MeloXPlayerRecede: scale + sink + corner radius + black stage)
+  const stageBackdropRef = useRef<HTMLDivElement | null>(null);
+  const appShellRef = useRef<HTMLDivElement | null>(null);
+  const shellScrimRef = useRef<HTMLDivElement | null>(null);
+
+  const handleDetailTransitionProgress = useCallback(
+    (p: number) => {
+      const shell = appShellRef.current;
+      const backdrop = stageBackdropRef.current;
+      const scrim = shellScrimRef.current;
+      if (!shell) return;
+      if (p <= 0.001) {
+        shell.style.transform = '';
+        shell.style.borderRadius = '';
+        if (backdrop) backdrop.style.background = '';
+        if (scrim) scrim.style.opacity = '0';
+        return;
+      }
+      const scaleX = 1 - (1 - 0.91) * p;
+      const scaleY = 1 - (1 - 0.93) * p;
+      const sinkY = 22 * p;
+      const radius = 20 * p;
+      shell.style.transform = `translate3d(0, ${sinkY.toFixed(2)}px, 0) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`;
+      shell.style.borderRadius = `${radius.toFixed(1)}px`;
+      if (backdrop) backdrop.style.background = '#000000';
+      if (scrim) scrim.style.opacity = (0.26 * p).toFixed(3);
+    },
+    [],
+  );
+
+  // Parabolic iOS overscroll damping on the main content scroll container
+  const { containerRef: scrollContainerRef, contentRef: scrollContentRef } = useOverScroll(
+    !store.settings.reduceMotion,
+  );
 
   const runSearch = useCallback(
     async (queryOverride?: string, platformOverride?: Platform | 'all') => {
@@ -54,12 +105,57 @@ export function App() {
 
   const { tab, setTab } = store;
 
+  const handleSelectTab = useCallback(
+    (next: typeof tab) => {
+      setActiveCollection(null);
+      setTab(next);
+    },
+    [setTab],
+  );
+
+  const handleOpenCollection = useCallback(
+    (collection: CollectionSummary, fromKey: string) => {
+      const heroKey = `collection-hero-${collection.source}-${collection.id}`;
+      flyArtwork({
+        fromKey,
+        toKey: heroKey,
+        imageUrl: collection.coverUrl ?? '',
+        fromRadius: 14,
+        toRadius: 18,
+        durationMs: 360,
+        reduceMotion: store.settings.reduceMotion,
+        onBeforeMeasureTarget: () => {
+          setActiveCollection({ collection, fromKey, heroKey });
+        },
+      });
+    },
+    [flyArtwork, store.settings.reduceMotion],
+  );
+
+  const handleCloseCollection = useCallback(() => {
+    const current = activeCollection;
+    if (!current) return;
+    flyArtwork({
+      fromKey: current.heroKey,
+      toKey: current.fromKey,
+      imageUrl: current.collection.coverUrl ?? '',
+      fromRadius: 18,
+      toRadius: 14,
+      durationMs: 340,
+      reduceMotion: store.settings.reduceMotion,
+      onBeforeMeasureTarget: () => {
+        setActiveCollection(null);
+      },
+    });
+  }, [activeCollection, flyArtwork, store.settings.reduceMotion]);
+
   // Allow Ctrl/Cmd+K from any tab to jump to Search and focus input
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        if (tab !== 'search') {
+        if (tab !== 'search' || activeCollection) {
           e.preventDefault();
+          setActiveCollection(null);
           setTab('search');
           requestAnimationFrame(() => {
             searchInputRef.current?.focus();
@@ -70,7 +166,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [tab, setTab]);
+  }, [tab, setTab, activeCollection]);
 
   const activeDownloads = useMemo(
     () =>
@@ -78,6 +174,11 @@ export function App() {
         (d) => d.status === 'waiting' || d.status === 'running' || d.status === 'tagging',
       ).length,
     [store.downloads],
+  );
+
+  const hasEnabledSearchPlugin = useMemo(
+    () => store.plugins.some((p) => p.enabled && p.capabilities.includes('search')),
+    [store.plugins],
   );
 
   const handlePrev = useCallback(() => {
@@ -96,113 +197,190 @@ export function App() {
   const currentTrackSaved = currentTrackId ? store.savedIds.has(currentTrackId) : false;
 
   return (
-    <div className="app-shell">
-      <Sidebar
-        tab={store.tab}
-        onSelect={store.setTab}
-        activeDownloads={activeDownloads}
-        savedCount={store.saved.length}
-        t={store.t}
-      />
-
-      <div className="main-column">
-        <TopBar
-          sources={store.sources}
-          appearance={store.settings.appearance}
-          onResync={() => void store.resyncSources()}
-          onToggleTheme={store.cycleTheme}
+    <div ref={stageBackdropRef} className="app-recede-stage">
+      <LiquidGlassFilters />
+      <div ref={appShellRef} className="app-shell">
+        <Sidebar
+          mode={store.settings.appMode}
+          tab={store.tab}
+          onSelect={handleSelectTab}
+          onSwitchMode={(m) => {
+            setActiveCollection(null);
+            void store.switchAppMode(m);
+          }}
+          activeDownloads={activeDownloads}
+          savedCount={store.saved.length}
+          localCount={store.localTracks.length}
+          liquidGlassEnabled={store.settings.liquidGlassEnabled}
           t={store.t}
         />
 
-        <main className="stage-scroll">
-          <div className="stage-inner">
-            {store.player.status === 'failed' && store.player.failure && !store.detailOpen && (
-              <PlaybackErrorBanner
-                failure={store.player.failure}
-                track={store.player.track}
-                language={store.settings.language}
-                onRetry={handleRetry}
-                onResync={() => void store.resyncSources()}
-                onDownload={(tr) => void store.enqueueDownloads([tr])}
-                t={store.t}
-              />
-            )}
+        <div className="main-column">
+          <TopBar
+            sources={store.sources}
+            appearance={store.settings.appearance}
+            onResync={() => void store.resyncSources()}
+            onToggleTheme={store.cycleTheme}
+            t={store.t}
+          />
 
-            {store.tab === 'search' && (
-              <SearchView
-                query={searchQuery}
-                platform={searchPlatform}
-                results={searchResults}
-                hasSearched={hasSearched}
-                loading={searchLoading}
-                error={searchError}
-                currentTrackId={currentTrackId}
-                savedIds={store.savedIds}
-                inputRef={searchInputRef}
-                onQueryChange={setSearchQuery}
-                onPlatformChange={setSearchPlatform}
-                onSearch={(q, p) => void runSearch(q, p)}
-                onPlay={(track, queue) => void store.playTrack(track, queue)}
-                onDownload={(track) => void store.enqueueDownloads([track])}
-                onDownloadBatch={(tracks) => void store.enqueueDownloads(tracks)}
-                onToggleSave={(track) => void store.toggleSaveTrack(track)}
-                t={store.t}
-              />
-            )}
+          <main ref={scrollContainerRef} className="stage-scroll">
+            <div ref={scrollContentRef} className="stage-inner">
+              {store.player.status === 'failed' && store.player.failure && !store.detailOpen && (
+                <PlaybackErrorBanner
+                  failure={store.player.failure}
+                  track={store.player.track}
+                  language={store.settings.language}
+                  onRetry={handleRetry}
+                  onResync={() => void store.resyncSources()}
+                  onDownload={(tr) => void store.enqueueDownloads([tr])}
+                  t={store.t}
+                />
+              )}
 
-            {store.tab === 'downloads' && (
-              <DownloadView
-                downloads={store.downloads}
-                onGoSearch={() => store.setTab('search')}
-                t={store.t}
-              />
-            )}
+              {activeCollection ? (
+                <CollectionDetailView
+                  collection={activeCollection.collection}
+                  heroSharedKey={activeCollection.heroKey}
+                  currentTrackId={currentTrackId}
+                  savedIds={store.savedIds}
+                  liquidGlassEnabled={store.settings.liquidGlassEnabled}
+                  onBack={handleCloseCollection}
+                  onPlay={(track, queue) => void store.playTrack(track, queue)}
+                  onDownload={(tracks) => void store.enqueueDownloads(tracks)}
+                  onToggleSave={(track) => void store.toggleSaveTrack(track)}
+                  t={store.t}
+                />
+              ) : (
+                <>
+                  {store.tab === 'discover' && (
+                    <DiscoverView
+                      liquidGlassEnabled={store.settings.liquidGlassEnabled}
+                      onOpenCollection={handleOpenCollection}
+                      t={store.t}
+                    />
+                  )}
 
-            {store.tab === 'saved' && (
-              <SavedView
-                saved={store.saved}
-                currentTrackId={currentTrackId}
-                onPlay={(track, queue) => void store.playTrack(track, queue)}
-                onDownload={(track) => void store.enqueueDownloads([track])}
-                onDownloadAll={(tracks) => void store.enqueueDownloads(tracks)}
-                onUnsave={(track) => void store.toggleSaveTrack(track)}
-                onGoSearch={() => store.setTab('search')}
-                t={store.t}
-              />
-            )}
+                  {store.tab === 'rankings' && (
+                    <RankingsView
+                      liquidGlassEnabled={store.settings.liquidGlassEnabled}
+                      onOpenCollection={handleOpenCollection}
+                      t={store.t}
+                    />
+                  )}
 
-            {store.tab === 'settings' && (
-              <SettingsView
-                settings={store.settings}
-                sources={store.sources}
-                openApiUrl={store.openApiUrl}
-                openApiToken={store.openApiToken}
-                onUpdateSettings={store.updateSettings}
-                t={store.t}
-              />
-            )}
-          </div>
-        </main>
+                  {store.tab === 'local' && (
+                    <LocalLibraryView
+                      tracks={store.localTracks}
+                      scanning={store.localScanning}
+                      currentTrackId={currentTrackId}
+                      savedIds={store.savedIds}
+                      liquidGlassEnabled={store.settings.liquidGlassEnabled}
+                      onRefresh={(force) => void store.refreshLocalTracks(force)}
+                      onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onToggleSave={(track) => void store.toggleSaveTrack(track)}
+                      onGoSearch={() => handleSelectTab('search')}
+                      t={store.t}
+                    />
+                  )}
 
-        <PlayBar
-          player={store.player}
-          progress={store.localProgress}
-          duration={store.localDuration}
-          isSaved={currentTrackSaved}
-          playQuality={store.settings.playQuality}
-          downloadQuality={store.settings.downloadQuality}
-          onTogglePlay={() => void store.togglePlayPause()}
-          onPrev={handlePrev}
-          onNext={handleNext}
-          onSeek={(secs) => void store.seekTo(secs)}
-          onVolume={(vol) => void store.setVolume(vol)}
-          onChangePlayQuality={(q) => void store.changePlayQuality(q)}
-          onChangeDownloadQuality={(q) => void store.changeDownloadQuality(q)}
-          onToggleSave={(track) => void store.toggleSaveTrack(track)}
-          onDownload={(track) => void store.enqueueDownloads([track])}
-          onOpenDetail={() => store.setDetailOpen(true)}
-          t={store.t}
-        />
+                  {store.tab === 'search' && (
+                    <SearchView
+                      query={searchQuery}
+                      platform={searchPlatform}
+                      results={searchResults}
+                      hasSearched={hasSearched}
+                      loading={searchLoading}
+                      error={searchError}
+                      currentTrackId={currentTrackId}
+                      savedIds={store.savedIds}
+                      hasPlugins={hasEnabledSearchPlugin}
+                      isStreamingMode={store.settings.appMode === 'streaming'}
+                      inputRef={searchInputRef}
+                      onQueryChange={setSearchQuery}
+                      onPlatformChange={setSearchPlatform}
+                      onSearch={(q, p) => void runSearch(q, p)}
+                      onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onDownload={(track) => void store.enqueueDownloads([track])}
+                      onDownloadBatch={(tracks) => void store.enqueueDownloads(tracks)}
+                      onToggleSave={(track) => void store.toggleSaveTrack(track)}
+                      t={store.t}
+                    />
+                  )}
+
+                  {store.tab === 'downloads' && (
+                    <DownloadView
+                      downloads={store.downloads}
+                      onGoSearch={() => handleSelectTab('search')}
+                      t={store.t}
+                    />
+                  )}
+
+                  {store.tab === 'saved' && (
+                    <SavedView
+                      saved={store.saved}
+                      currentTrackId={currentTrackId}
+                      onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onDownload={(track) => void store.enqueueDownloads([track])}
+                      onDownloadAll={(tracks) => void store.enqueueDownloads(tracks)}
+                      onUnsave={(track) => void store.toggleSaveTrack(track)}
+                      onGoSearch={() => handleSelectTab('search')}
+                      t={store.t}
+                    />
+                  )}
+
+                  {store.tab === 'settings' && (
+                    <SettingsView
+                      settings={store.settings}
+                      sources={store.sources}
+                      sourceList={store.sourceList}
+                      resolvers={store.resolvers}
+                      plugins={store.plugins}
+                      openApiUrl={store.openApiUrl}
+                      openApiToken={store.openApiToken}
+                      onUpdateSettings={store.updateSettings}
+                      onSwitchMode={store.switchAppMode}
+                      onResyncSources={store.resyncSources}
+                      onImportLxScript={store.importLxScript}
+                      onToggleLxScript={store.toggleLxScript}
+                      onDeleteLxScript={store.deleteLxScript}
+                      onSaveResolver={store.saveResolverConfig}
+                      onInstallPlugin={store.installPluginArchive}
+                      onTogglePlugin={store.togglePlugin}
+                      onUninstallPlugin={store.uninstallPlugin}
+                      onSetPluginCredential={store.setPluginCredential}
+                      onNotifyError={(msg) => store.pushToast(msg, 'error')}
+                      t={store.t}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          </main>
+
+          <PlayBar
+            player={store.player}
+            progress={store.localProgress}
+            duration={store.localDuration}
+            isSaved={currentTrackSaved}
+            playQuality={store.settings.playQuality}
+            downloadQuality={store.settings.downloadQuality}
+            liquidGlassEnabled={store.settings.liquidGlassEnabled}
+            reduceMotion={store.settings.reduceMotion}
+            onTogglePlay={() => void store.togglePlayPause()}
+            onPrev={handlePrev}
+            onNext={handleNext}
+            onSeek={(secs) => void store.seekTo(secs)}
+            onVolume={(vol) => void store.setVolume(vol)}
+            onChangePlayQuality={(q) => void store.changePlayQuality(q)}
+            onChangeDownloadQuality={(q) => void store.changeDownloadQuality(q)}
+            onToggleSave={(track) => void store.toggleSaveTrack(track)}
+            onDownload={(track) => void store.enqueueDownloads([track])}
+            onOpenDetail={() => store.setDetailOpen(true)}
+            t={store.t}
+          />
+        </div>
+        <div ref={shellScrimRef} className="app-shell-recede-scrim" aria-hidden="true" />
       </div>
 
       {store.detailOpen && store.player.track && (
@@ -214,6 +392,10 @@ export function App() {
           language={store.settings.language}
           playQuality={store.settings.playQuality}
           downloadQuality={store.settings.downloadQuality}
+          flowingLightEnabled={store.settings.flowingLightEnabled}
+          reduceMotion={store.settings.reduceMotion}
+          transitionMs={store.settings.playerTransitionMs}
+          onTransitionProgress={handleDetailTransitionProgress}
           onClose={() => store.setDetailOpen(false)}
           onTogglePlay={() => void store.togglePlayPause()}
           onPrev={handlePrev}
@@ -234,4 +416,11 @@ export function App() {
     </div>
   );
 }
-export default App;
+
+export function App() {
+  return (
+    <SharedArtworkProvider>
+      <AppInner />
+    </SharedArtworkProvider>
+  );
+}

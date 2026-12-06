@@ -245,11 +245,17 @@ mod tests {
         let client = Client::new();
         let (tx, _rx) = broadcast::channel(64);
         let sources = SourceManager::new(client.clone(), storage.clone(), tx.clone());
+        let resolvers = crate::resolvers::ResolverManager::new(storage.clone(), tx.clone());
+        let plugins = crate::plugins::PluginManager::new(storage.clone(), tx.clone());
+        let local_library = crate::local_library::LocalLibrary::new(storage.clone());
         let proxy = StreamProxy::new(client.clone());
         let player = PlayerManager::new(
             client.clone(),
             storage.clone(),
             sources.clone(),
+            resolvers.clone(),
+            plugins.clone(),
+            local_library.clone(),
             proxy.clone(),
             tx.clone(),
         );
@@ -260,6 +266,9 @@ mod tests {
             client,
             storage,
             sources,
+            resolvers,
+            plugins,
+            local_library,
             player,
             downloads,
             proxy,
