@@ -1,0 +1,15 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "category": "Music",
+    "shortDescription": "Lossless music search, download, and playback",
+    "resources": [
+      "runtime/bin/1music-core",
+      "runtime/web/dist/**/*"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    }
+  }
+}

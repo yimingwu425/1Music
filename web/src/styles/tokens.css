@@ -1,0 +1,264 @@
+/* ==========================================================================
+   1Product Design Language v3.1 — Cool Sky Daylight & Obsidian Dark Tokens
+   ========================================================================== */
+:root {
+  color-scheme: light;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+
+  --z-backdrop: -1;
+  --z-base: 0;
+  --z-sticky: 20;
+  --z-chrome: 40;
+  --z-dropdown: 100;
+  --z-drawer: 200;
+  --z-modal: 300;
+  --z-toast: 400;
+  --z-tooltip: 500;
+
+  --canvas: #f4f7fc;
+  --sky-backdrop:
+    radial-gradient(ellipse 72% 58% at 86% 6%, rgb(59 112 254 / 0.16), transparent 64%),
+    radial-gradient(ellipse 58% 52% at 56% 46%, rgb(37 99 235 / 0.075), transparent 62%),
+    radial-gradient(ellipse 48% 44% at 14% 88%, rgb(59 130 246 / 0.095), transparent 60%),
+    radial-gradient(ellipse 44% 36% at 88% 82%, rgb(206 204 196 / 0.18), transparent 58%),
+    linear-gradient(158deg, #f7f9fe 0%, #f1f5fc 54%, #f5f7fb 100%);
+  --nav-bg: rgb(238 244 252 / 0.68);
+  --nav-selected: rgb(255 255 255 / 0.94);
+  --nav-selected-shadow: 0 3px 14px rgb(37 99 235 / 0.06);
+
+  --surface: rgb(255 255 255 / 0.78);
+  --surface-strong: rgb(255 255 255 / 0.94);
+  --surface-glass-input: rgb(255 255 255 / 0.88);
+  --surface-glass-btn: rgb(255 255 255 / 0.78);
+  --surface-glass-pill: rgb(255 255 255 / 0.62);
+  --surface-glass-lens: rgb(255 255 255 / 0.82);
+  --surface-hover-row: rgb(255 255 255 / 0.58);
+  --surface-hover-ghost: rgb(255 255 255 / 0.84);
+  --subtle: rgb(30 64 175 / 0.048);
+
+  --edge-specular: rgb(255 255 255 / 0.92);
+  --edge-glass: rgb(255 255 255 / 0.85);
+  --control-border: rgb(15 23 42 / 0.20);
+  --line: rgb(30 64 175 / 0.075);
+  --line-strong: rgb(30 64 175 / 0.18);
+
+  --text: #0f172a;
+  --muted: #525f73;
+  --muted-quiet: #5e6c80;
+  --disabled-fg: rgb(91 104 124 / 0.56);
+
+  --accent: #2563eb;
+  --accent-focus: #2563eb;
+  --focus-ring: rgb(37 99 235 / 0.16);
+  --selection-bg: rgb(37 99 235 / 0.13);
+  --selection-bg-hover: rgb(37 99 235 / 0.19);
+  --selection-fg: #1e3a8a;
+  --code-badge-bg: rgb(37 99 235 / 0.10);
+  --control-active: #3b63b8;
+  --control-active-hover: #3154a0;
+
+  --primary-bg: #0f172a;
+  --primary-fg: #ffffff;
+  --primary-hover: #1e293b;
+  --primary-active: #090e1a;
+  --primary-shadow: 0 8px 22px rgb(15 23 42 / 0.16);
+  --primary-shadow-hover: 0 10px 26px rgb(37 99 235 / 0.22);
+
+  --status-bg: rgb(30 64 175 / 0.065);
+  --status-fg: #525f73;
+  --status-warn-bg: rgb(15 23 42 / 0.07);
+  --status-warn-fg: #5c4b4e;
+  --status-warn-dot: #8c6568;
+  --destructive-hover-fg: #6b4548;
+
+  --error-fg: #9f2d27;
+  --error-bg: rgb(180 35 24 / 0.08);
+  --error-border: rgb(180 35 24 / 0.32);
+
+  --shadow-input: 0 6px 22px rgb(37 99 235 / 0.06), 0 1px 4px rgb(15 23 42 / 0.04);
+  --shadow-hero-input: 0 12px 34px rgb(37 99 235 / 0.09), 0 2px 6px rgb(15 23 42 / 0.04);
+  --shadow-btn: 0 4px 14px rgb(37 99 235 / 0.06);
+  --shadow-lens: 0 14px 36px rgb(37 99 235 / 0.11), inset 0 1px 0 rgb(255 255 255 / 0.96);
+  --shadow-modal: 0 24px 64px rgb(15 23 42 / 0.14);
+
+  --btn-secondary-hover-bg: rgb(37 99 235 / 0.13);
+  --btn-secondary-hover-border: rgb(37 99 235 / 0.25);
+  --btn-secondary-hover-fg: #1e3a8a;
+  --pill-border: rgb(255 255 255 / 0.80);
+  --pill-hover-bg: rgb(255 255 255 / 0.90);
+  --input-hover-bg: rgb(255 255 255 / 0.95);
+  --input-hover-border: rgb(37 99 235 / 0.30);
+  --input-focus-bg: #ffffff;
+  --check-bg: rgb(255 255 255 / 0.78);
+  --check-border: rgb(15 23 42 / 0.28);
+
+  --r-check: 6px;
+  --r-badge: 10px;
+  --r-nav: 12px;
+  --r-row: 16px;
+  --r-lens: 18px;
+  --r-modal: 22px;
+  --r-search: 32px;
+  --r-pill: 999px;
+
+  --sidebar-width: 13.5rem;
+  --stage-pad-x: clamp(24px, 4vw, 48px);
+  --stage-pad-y: 32px;
+  --measure-focal: 38rem;
+  --measure-list: 56rem;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --canvas: #08090c;
+  --sky-backdrop:
+    radial-gradient(ellipse 68% 58% at 84% 12%, rgb(66 116 184 / 0.40), transparent 64%),
+    radial-gradient(ellipse 56% 54% at 58% 50%, rgb(32 74 126 / 0.34), transparent 62%),
+    radial-gradient(ellipse 46% 36% at 88% 76%, rgb(206 200 187 / 0.14), transparent 58%),
+    radial-gradient(ellipse 44% 48% at 14% 84%, rgb(77 107 254 / 0.15), transparent 60%),
+    linear-gradient(155deg, #06080d 0%, #0b1220 52%, #070a10 100%);
+  --nav-bg: rgb(8 10 15 / 0.62);
+  --nav-selected: rgb(255 255 255 / 0.11);
+  --nav-selected-shadow: inset 0 1px 0 rgb(255 255 255 / 0.12);
+
+  --surface: rgb(255 255 255 / 0.05);
+  --surface-strong: rgb(14 19 30 / 0.94);
+  --surface-glass-input: rgb(255 255 255 / 0.075);
+  --surface-glass-btn: rgb(255 255 255 / 0.085);
+  --surface-glass-pill: rgb(255 255 255 / 0.065);
+  --surface-glass-lens: rgb(16 23 37 / 0.86);
+  --surface-hover-row: rgb(255 255 255 / 0.055);
+  --surface-hover-ghost: rgb(255 255 255 / 0.11);
+  --subtle: rgb(255 255 255 / 0.065);
+
+  --edge-specular: rgb(255 255 255 / 0.15);
+  --edge-glass: rgb(255 255 255 / 0.13);
+  --control-border: rgb(226 234 248 / 0.30);
+  --line: rgb(255 255 255 / 0.10);
+  --line-strong: rgb(255 255 255 / 0.24);
+
+  --text: #f5f7fb;
+  --muted: rgb(226 234 248 / 0.70);
+  --muted-quiet: rgb(226 234 248 / 0.60);
+  --disabled-fg: rgb(226 234 248 / 0.38);
+
+  --accent: #7a96ff;
+  --accent-focus: #8ca5ff;
+  --focus-ring: rgb(77 107 254 / 0.28);
+  --selection-bg: rgb(96 132 255 / 0.22);
+  --selection-bg-hover: rgb(96 132 255 / 0.30);
+  --selection-fg: #e8eeff;
+  --code-badge-bg: rgb(96 132 255 / 0.20);
+  --control-active: #4d6bfe;
+  --control-active-hover: #627eff;
+
+  --primary-bg: #ffffff;
+  --primary-fg: #08090c;
+  --primary-hover: #e7eeff;
+  --primary-active: #d6e2ff;
+  --primary-shadow: 0 8px 26px rgb(0 0 0 / 0.42);
+  --primary-shadow-hover: 0 10px 28px rgb(0 0 0 / 0.50);
+
+  --status-bg: rgb(255 255 255 / 0.085);
+  --status-fg: rgb(226 234 248 / 0.70);
+  --status-warn-bg: rgb(255 255 255 / 0.09);
+  --status-warn-fg: #d6b6b8;
+  --status-warn-dot: #c99a9e;
+  --destructive-hover-fg: #e4b5b8;
+
+  --error-fg: #ffb4ab;
+  --error-bg: rgb(180 35 24 / 0.24);
+  --error-border: rgb(255 180 171 / 0.42);
+
+  --shadow-input: 0 8px 24px rgb(0 0 0 / 0.28);
+  --shadow-hero-input: 0 24px 64px rgb(0 0 0 / 0.45), inset 0 1px 0 rgb(255 255 255 / 0.10);
+  --shadow-btn: none;
+  --shadow-lens: 0 16px 40px rgb(0 0 0 / 0.38), inset 0 1px 0 rgb(255 255 255 / 0.12);
+  --shadow-modal: 0 28px 72px rgb(0 0 0 / 0.56);
+
+  --btn-secondary-hover-bg: rgb(255 255 255 / 0.14);
+  --btn-secondary-hover-border: rgb(255 255 255 / 0.24);
+  --btn-secondary-hover-fg: #ffffff;
+  --pill-border: rgb(255 255 255 / 0.14);
+  --pill-hover-bg: rgb(255 255 255 / 0.13);
+  --input-hover-bg: rgb(255 255 255 / 0.11);
+  --input-hover-border: rgb(255 255 255 / 0.24);
+  --input-focus-bg: rgb(16 23 37 / 0.92);
+  --check-bg: rgb(255 255 255 / 0.08);
+  --check-border: rgb(226 234 248 / 0.34);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --canvas: #08090c;
+    --sky-backdrop:
+      radial-gradient(ellipse 68% 58% at 84% 12%, rgb(66 116 184 / 0.40), transparent 64%),
+      radial-gradient(ellipse 56% 54% at 58% 50%, rgb(32 74 126 / 0.34), transparent 62%),
+      radial-gradient(ellipse 46% 36% at 88% 76%, rgb(206 200 187 / 0.14), transparent 58%),
+      radial-gradient(ellipse 44% 48% at 14% 84%, rgb(77 107 254 / 0.15), transparent 60%),
+      linear-gradient(155deg, #06080d 0%, #0b1220 52%, #070a10 100%);
+    --nav-bg: rgb(8 10 15 / 0.62);
+    --nav-selected: rgb(255 255 255 / 0.11);
+    --nav-selected-shadow: inset 0 1px 0 rgb(255 255 255 / 0.12);
+    --surface: rgb(255 255 255 / 0.05);
+    --surface-strong: rgb(14 19 30 / 0.94);
+    --surface-glass-input: rgb(255 255 255 / 0.075);
+    --surface-glass-btn: rgb(255 255 255 / 0.085);
+    --surface-glass-pill: rgb(255 255 255 / 0.065);
+    --surface-glass-lens: rgb(16 23 37 / 0.86);
+    --surface-hover-row: rgb(255 255 255 / 0.055);
+    --surface-hover-ghost: rgb(255 255 255 / 0.11);
+    --subtle: rgb(255 255 255 / 0.065);
+    --edge-specular: rgb(255 255 255 / 0.15);
+    --edge-glass: rgb(255 255 255 / 0.13);
+    --control-border: rgb(226 234 248 / 0.30);
+    --line: rgb(255 255 255 / 0.10);
+    --line-strong: rgb(255 255 255 / 0.24);
+    --text: #f5f7fb;
+    --muted: rgb(226 234 248 / 0.70);
+    --muted-quiet: rgb(226 234 248 / 0.60);
+    --disabled-fg: rgb(226 234 248 / 0.38);
+    --accent: #7a96ff;
+    --accent-focus: #8ca5ff;
+    --focus-ring: rgb(77 107 254 / 0.28);
+    --selection-bg: rgb(96 132 255 / 0.22);
+    --selection-bg-hover: rgb(96 132 255 / 0.30);
+    --selection-fg: #e8eeff;
+    --code-badge-bg: rgb(96 132 255 / 0.20);
+    --control-active: #4d6bfe;
+    --control-active-hover: #627eff;
+    --primary-bg: #ffffff;
+    --primary-fg: #08090c;
+    --primary-hover: #e7eeff;
+    --primary-active: #d6e2ff;
+    --primary-shadow: 0 8px 26px rgb(0 0 0 / 0.42);
+    --primary-shadow-hover: 0 10px 28px rgb(0 0 0 / 0.50);
+    --status-bg: rgb(255 255 255 / 0.085);
+    --status-fg: rgb(226 234 248 / 0.70);
+    --status-warn-bg: rgb(255 255 255 / 0.09);
+    --status-warn-fg: #d6b6b8;
+    --status-warn-dot: #c99a9e;
+    --destructive-hover-fg: #e4b5b8;
+    --error-fg: #ffb4ab;
+    --error-bg: rgb(180 35 24 / 0.24);
+    --error-border: rgb(255 180 171 / 0.42);
+    --shadow-input: 0 8px 24px rgb(0 0 0 / 0.28);
+    --shadow-hero-input: 0 24px 64px rgb(0 0 0 / 0.45), inset 0 1px 0 rgb(255 255 255 / 0.10);
+    --shadow-btn: none;
+    --shadow-lens: 0 16px 40px rgb(0 0 0 / 0.38), inset 0 1px 0 rgb(255 255 255 / 0.12);
+    --shadow-modal: 0 28px 72px rgb(0 0 0 / 0.56);
+    --btn-secondary-hover-bg: rgb(255 255 255 / 0.14);
+    --btn-secondary-hover-border: rgb(255 255 255 / 0.24);
+    --btn-secondary-hover-fg: #ffffff;
+    --pill-border: rgb(255 255 255 / 0.14);
+    --pill-hover-bg: rgb(255 255 255 / 0.13);
+    --input-hover-bg: rgb(255 255 255 / 0.11);
+    --input-hover-border: rgb(255 255 255 / 0.24);
+    --input-focus-bg: rgb(16 23 37 / 0.92);
+    --check-bg: rgb(255 255 255 / 0.08);
+    --check-border: rgb(226 234 248 / 0.34);
+  }
+}

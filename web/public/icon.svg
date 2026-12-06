@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="#eef5ff"/>
+  <!-- Left vertical plane (white, matching 1Paper & 1Question left highlight) -->
+  <path d="M244 336 368 264 368 776 244 704Z" fill="#fff"/>
+  <!-- Left descending valley fold (sky blue) -->
+  <path d="M368 264 512 444 512 588 368 408Z" fill="#85c6f8"/>
+  <!-- Right ascending valley fold (mid blue) -->
+  <path d="M512 444 656 264 656 408 512 588Z" fill="#4599f5"/>
+  <!-- Right vertical plane (deep royal blue accent) -->
+  <path d="M656 264 780 336 780 704 656 776Z" fill="#205cf0"/>
+</svg>

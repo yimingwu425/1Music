@@ -1,0 +1,462 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  api,
+  type AppSettings,
+  type Appearance,
+  type DownloadTask,
+  type PlayerSnapshot,
+  type Quality,
+  type ServerEvent,
+  type SourceSyncSnapshot,
+  type Track,
+} from '../api/client';
+import { translate, type Language, type TranslationKey } from '../i18n';
+
+export type NavTab = 'search' | 'downloads' | 'saved' | 'settings';
+
+export interface ToastItem {
+  id: number;
+  text: string;
+  tone: 'info' | 'error';
+}
+
+const DEFAULT_PLAYER: PlayerSnapshot = {
+  status: 'idle',
+  track: null,
+  lyric: { lyric: '', tlyric: '', rlyric: '', lxlyric: '' },
+  progress: 0,
+  duration: 0,
+  volume: 0.85,
+  playMode: 'listloop',
+  queueIndex: 0,
+  queueLen: 0,
+};
+
+const DEFAULT_SOURCES: SourceSyncSnapshot = {
+  state: 'idle',
+  totalScripts: 0,
+  healthySources: 0,
+  healthyByPlatform: {},
+  message: '',
+};
+
+const DEFAULT_SETTINGS: AppSettings = {
+  downloadDir: '',
+  language: 'zh-CN',
+  appearance: 'system',
+  playQuality: '320k',
+  downloadQuality: 'flac24bit',
+};
+
+function applyThemeToDom(appearance: Appearance) {
+  const root = document.documentElement;
+  if (appearance === 'system') {
+    delete root.dataset.theme;
+  } else {
+    root.dataset.theme = appearance;
+  }
+  try {
+    localStorage.setItem('1music.appearance', appearance);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function useAppStore() {
+  const [tab, setTab] = useState<NavTab>('search');
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [saved, setSaved] = useState<Track[]>([]);
+  const [downloads, setDownloads] = useState<DownloadTask[]>([]);
+  const [player, setPlayer] = useState<PlayerSnapshot>(DEFAULT_PLAYER);
+  const [sources, setSources] = useState<SourceSyncSnapshot>(DEFAULT_SOURCES);
+  const [openApiUrl, setOpenApiUrl] = useState<string>('http://127.0.0.1:23330');
+  const [openApiToken, setOpenApiToken] = useState<string | null>(null);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [localProgress, setLocalProgress] = useState(0);
+  const [localDuration, setLocalDuration] = useState(0);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const lastStreamUrlRef = useRef<string | null>(null);
+  const lastProgressSentRef = useRef<number>(0);
+  const lastFailureIdRef = useRef<string>('');
+  const toastSeqRef = useRef(1);
+  const langRef = useRef<Language>('zh-CN');
+
+  useEffect(() => {
+    langRef.current = settings.language;
+    document.documentElement.lang = settings.language;
+  }, [settings.language]);
+
+  const t = useCallback(
+    (key: TranslationKey, vars?: Record<string, string | number>) =>
+      translate(settings.language, key, vars),
+    [settings.language],
+  );
+
+  const pushToast = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, tone === 'error' ? 4500 : 2600);
+  }, []);
+
+  const refreshSaved = useCallback(async () => {
+    try {
+      const res = await api.listSaved();
+      setSaved(res.tracks);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Initial bootstrap + SSE connection
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .bootstrap()
+      .then((data) => {
+        if (cancelled) return;
+        setSettings(data.settings);
+        applyThemeToDom(data.settings.appearance);
+        setSaved(data.saved);
+        setDownloads(data.downloads);
+        setPlayer(data.player);
+        setLocalProgress(data.player.progress || 0);
+        setLocalDuration(data.player.duration || 0);
+        setSources(data.sources);
+        if (data.openApiUrl) setOpenApiUrl(data.openApiUrl);
+        setOpenApiToken(data.openApiToken ?? null);
+      })
+      .catch(() => {
+        // core starting
+      });
+
+    const es = new EventSource('/api/events');
+    es.onmessage = (ev) => {
+      try {
+        const event = JSON.parse(ev.data) as ServerEvent;
+        switch (event.type) {
+          case 'player': {
+            const snap = event.payload;
+            setPlayer(snap);
+            if (snap.status === 'failed' && snap.failure) {
+              const sig = `${snap.track?.id ?? ''}:${snap.failure.code}:${snap.failure.attempts.length}`;
+              if (sig !== lastFailureIdRef.current) {
+                lastFailureIdRef.current = sig;
+                const msg =
+                  langRef.current === 'en' ? snap.failure.summaryEn : snap.failure.summary;
+                pushToast(msg, 'error');
+              }
+            }
+            break;
+          }
+          case 'download': {
+            const task = event.payload;
+            setDownloads((prev) => {
+              const idx = prev.findIndex((x) => x.id === task.id);
+              if (idx === -1) return [task, ...prev];
+              const next = [...prev];
+              next[idx] = task;
+              return next;
+            });
+            break;
+          }
+          case 'download_removed': {
+            const removed = new Set(event.payload.ids);
+            setDownloads((prev) => prev.filter((x) => !removed.has(x.id)));
+            break;
+          }
+          case 'saved_updated':
+            void refreshSaved();
+            break;
+          case 'settings':
+            setSettings(event.payload);
+            applyThemeToDom(event.payload.appearance);
+            break;
+          case 'sources':
+            setSources(event.payload);
+            break;
+        }
+      } catch {
+        // ignore malformed SSE
+      }
+    };
+
+    return () => {
+      cancelled = true;
+      es.close();
+    };
+  }, [pushToast, refreshSaved]);
+
+  // HTMLAudioElement lifecycle & MediaSession sync
+  useEffect(() => {
+    const audio = new Audio();
+    audio.preload = 'auto';
+    audioRef.current = audio;
+
+    const onTimeUpdate = () => {
+      const cur = audio.currentTime || 0;
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      setLocalProgress(cur);
+      if (dur > 0) setLocalDuration(dur);
+      const now = Date.now();
+      if (now - lastProgressSentRef.current > 1000) {
+        lastProgressSentRef.current = now;
+        void api.reportProgress(cur, dur > 0 ? dur : undefined).catch(() => {});
+      }
+    };
+
+    const onLoadedMetadata = () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        setLocalDuration(audio.duration);
+      }
+    };
+
+    const onEnded = () => {
+      void api.playerCommand('next').catch(() => {});
+    };
+
+    const onError = () => {
+      if (!audio.src) return;
+      const code = audio.error?.code;
+      const detail =
+        code === 3
+          ? 'MEDIA_ERR_DECODE'
+          : code === 4
+            ? 'MEDIA_ERR_SRC_NOT_SUPPORTED'
+            : 'MEDIA_ERR_NETWORK';
+      void api.reportDecodeError(detail).catch(() => {});
+    };
+
+    audio.addEventListener('timeupdate', onTimeUpdate);
+    audio.addEventListener('loadedmetadata', onLoadedMetadata);
+    audio.addEventListener('ended', onEnded);
+    audio.addEventListener('error', onError);
+
+    return () => {
+      audio.pause();
+      audio.src = '';
+      audio.removeEventListener('timeupdate', onTimeUpdate);
+      audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('error', onError);
+    };
+  }, []);
+
+  // Synchronize PlayerSnapshot -> HTMLAudioElement
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    audio.volume = player.volume;
+
+    if (player.streamUrl && player.streamUrl !== lastStreamUrlRef.current) {
+      lastStreamUrlRef.current = player.streamUrl;
+      audio.src = player.streamUrl;
+      setLocalProgress(0);
+      setLocalDuration(player.duration || 0);
+      if (player.status === 'playing') {
+        void audio.play().catch((err) => {
+          // Autoplay block or decode failure: surface cleanly if not AbortError
+          if (err?.name && err.name !== 'AbortError' && err.name !== 'NotAllowedError') {
+            void api.reportDecodeError(String(err.message || err.name)).catch(() => {});
+          }
+        });
+      }
+    } else if (!player.streamUrl && lastStreamUrlRef.current) {
+      lastStreamUrlRef.current = null;
+      audio.pause();
+      audio.removeAttribute('src');
+    } else if (player.status === 'playing' && audio.paused && audio.src) {
+      void audio.play().catch(() => {});
+    } else if (player.status !== 'playing' && !audio.paused) {
+      audio.pause();
+    }
+
+    if ('mediaSession' in navigator && player.track) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: player.track.name,
+        artist: player.track.singer,
+        album: player.track.albumName,
+        artwork: player.track.picUrl ? [{ src: player.track.picUrl }] : [],
+      });
+      navigator.mediaSession.setActionHandler('play', () => void api.playerCommand('play'));
+      navigator.mediaSession.setActionHandler('pause', () => void api.playerCommand('pause'));
+      navigator.mediaSession.setActionHandler('nexttrack', () => void api.playerCommand('next'));
+      navigator.mediaSession.setActionHandler('previoustrack', () => void api.playerCommand('prev'));
+    }
+  }, [player.streamUrl, player.status, player.volume, player.track, player.duration]);
+
+  // Global keyboard shortcuts (Esc closes PlayDetail, Space toggles play when not typing)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && detailOpen) {
+        setDetailOpen(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (e.code === 'Space' && player.track) {
+        e.preventDefault();
+        void api.playerCommand(player.status === 'playing' ? 'pause' : 'play');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [detailOpen, player.track, player.status]);
+
+  const savedIds = new Set(saved.map((item) => item.id));
+
+  const playTrack = useCallback(async (track: Track, queue?: Track[]) => {
+    lastFailureIdRef.current = '';
+    try {
+      const snap = await api.playTrack(track, queue);
+      setPlayer(snap);
+    } catch (err) {
+      pushToast(String(err), 'error');
+    }
+  }, [pushToast]);
+
+  const togglePlayPause = useCallback(async () => {
+    if (!player.track) return;
+    if (player.status === 'failed') {
+      await api.playerCommand('retry');
+      return;
+    }
+    await api.playerCommand(player.status === 'playing' ? 'pause' : 'play');
+  }, [player.status, player.track]);
+
+  const seekTo = useCallback(async (secs: number) => {
+    const audio = audioRef.current;
+    if (audio && audio.src) {
+      audio.currentTime = secs;
+    }
+    setLocalProgress(secs);
+    await api.playerCommand('seek', { offset: secs }).catch(() => {});
+  }, []);
+
+  const setVolume = useCallback(async (vol: number) => {
+    if (audioRef.current) audioRef.current.volume = vol;
+    setPlayer((p) => ({ ...p, volume: vol }));
+    await api.playerCommand('volume', { volume: vol }).catch(() => {});
+  }, []);
+
+  const toggleSaveTrack = useCallback(
+    async (track: Track) => {
+      const exists = saved.some((x) => x.id === track.id);
+      if (exists) {
+        await api.removeSaved(track.id);
+        setSaved((prev) => prev.filter((x) => x.id !== track.id));
+        pushToast(t('track.unsavedToast'));
+      } else {
+        await api.addSaved(track);
+        setSaved((prev) => [track, ...prev.filter((x) => x.id !== track.id)]);
+        pushToast(t('track.savedToast'));
+      }
+    },
+    [saved, pushToast, t],
+  );
+
+  const enqueueDownloads = useCallback(
+    async (tracks: Track[], qualityOverride?: Quality) => {
+      if (tracks.length === 0) return;
+      try {
+        await api.enqueueDownloads(tracks, qualityOverride ?? settings.downloadQuality);
+        pushToast(t('track.downloadQueued', { n: tracks.length }));
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast, settings.downloadQuality, t],
+  );
+
+  const updateSettings = useCallback(
+    async (patch: Partial<AppSettings>, notify = false) => {
+      try {
+        const updated = await api.updateSettings(patch);
+        setSettings(updated);
+        applyThemeToDom(updated.appearance);
+        if (notify) {
+          pushToast(translate(updated.language, 'settings.savedToast'));
+        }
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const changePlayQuality = useCallback(
+    async (quality: Quality) => {
+      await updateSettings({ playQuality: quality }, false);
+      if (player.track) {
+        lastFailureIdRef.current = '';
+        try {
+          const snap = await api.playerCommand('quality', { quality });
+          setPlayer(snap);
+        } catch (err) {
+          pushToast(String(err), 'error');
+        }
+      }
+    },
+    [player.track, pushToast, updateSettings],
+  );
+
+  const changeDownloadQuality = useCallback(
+    async (quality: Quality) => {
+      await updateSettings({ downloadQuality: quality }, true);
+    },
+    [updateSettings],
+  );
+
+  const cycleTheme = useCallback(() => {
+    const isDarkNow =
+      settings.appearance === 'dark' ||
+      (settings.appearance === 'system' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches);
+    const next: Appearance = isDarkNow ? 'light' : 'dark';
+    void updateSettings({ appearance: next }, false);
+  }, [settings.appearance, updateSettings]);
+
+  const resyncSources = useCallback(async () => {
+    try {
+      const res = await api.syncSources();
+      setSources(res.snapshot);
+      pushToast(t('sources.syncedToast', { n: res.snapshot.healthySources }));
+    } catch (err) {
+      pushToast(String(err), 'error');
+    }
+  }, [pushToast, t]);
+
+  return {
+    tab,
+    setTab,
+    settings,
+    updateSettings,
+    changePlayQuality,
+    changeDownloadQuality,
+    cycleTheme,
+    saved,
+    savedIds,
+    toggleSaveTrack,
+    downloads,
+    enqueueDownloads,
+    player,
+    localProgress,
+    localDuration: localDuration || player.duration || 0,
+    playTrack,
+    togglePlayPause,
+    seekTo,
+    setVolume,
+    sources,
+    resyncSources,
+    openApiUrl,
+    openApiToken,
+    detailOpen,
+    setDetailOpen,
+    toasts,
+    t,
+  };
+}

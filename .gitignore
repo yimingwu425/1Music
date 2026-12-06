@@ -1,0 +1,22 @@
+# Rust
+/target
+**/target
+Cargo.lock.bak
+
+# Node / Web
+web/node_modules
+web/dist
+web/.vite
+
+# Desktop packaged runtime staging
+desktop/runtime
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+*.log
+*.db
+*.db-wal
+*.db-shm
