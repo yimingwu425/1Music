@@ -1,9 +1,12 @@
 pub mod api;
 pub mod download;
+pub mod local_library;
 pub mod models;
 pub mod openapi;
 pub mod platforms;
 pub mod player;
+pub mod plugins;
+pub mod resolvers;
 pub mod security;
 pub mod sources;
 pub mod storage;
@@ -11,9 +14,12 @@ pub mod sync_util;
 
 use crate::api::{build_router, AppState};
 use crate::download::DownloadManager;
+use crate::local_library::LocalLibrary;
 use crate::openapi::build_openapi_router;
 use crate::player::proxy::StreamProxy;
 use crate::player::PlayerManager;
+use crate::plugins::PluginManager;
+use crate::resolvers::ResolverManager;
 use crate::security::OpenApiSecurity;
 use crate::sources::SourceManager;
 use crate::storage::Storage;
@@ -60,11 +66,17 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
 
     let (events_tx, _) = broadcast::channel(256);
     let sources = SourceManager::new(client.clone(), storage.clone(), events_tx.clone());
+    let resolvers = ResolverManager::new(storage.clone(), events_tx.clone());
+    let plugins = PluginManager::new(storage.clone(), events_tx.clone());
+    let local_library = LocalLibrary::new(storage.clone());
     let proxy = StreamProxy::new(client.clone());
     let player = PlayerManager::new(
         client.clone(),
         storage.clone(),
         sources.clone(),
+        resolvers.clone(),
+        plugins.clone(),
+        local_library.clone(),
         proxy.clone(),
         events_tx.clone(),
     );
@@ -104,6 +116,9 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
         client,
         storage,
         sources: sources.clone(),
+        resolvers,
+        plugins,
+        local_library,
         player,
         downloads,
         proxy,

@@ -1,11 +1,14 @@
 import type { Language } from '../i18n';
 
-export type Platform = 'kw' | 'kg' | 'tx' | 'wy' | 'mg';
+export type Platform = 'kw' | 'kg' | 'tx' | 'wy' | 'mg' | 'local' | 'plugin';
+export type OnlinePlatform = 'kw' | 'kg' | 'tx' | 'wy' | 'mg';
 export type Quality = 'flac24bit' | 'flac' | '320k' | '128k';
 export type Appearance = 'system' | 'light' | 'dark';
+export type AppMode = 'local' | 'streaming';
 export type PlayStatus = 'idle' | 'resolving' | 'playing' | 'paused' | 'failed';
 export type PlayMode = 'listloop' | 'singleloop' | 'shuffle';
 export type DownloadStatus = 'waiting' | 'running' | 'tagging' | 'paused' | 'completed' | 'error';
+export type ResolverKind = 'meting' | 'chksz' | 'unm';
 
 export interface QualityInfo {
   type: Quality;
@@ -30,6 +33,8 @@ export interface Track {
   strMediaMid?: string | null;
   songId?: string | null;
   lrcUrl?: string | null;
+  localPath?: string | null;
+  pluginId?: string | null;
 }
 
 export interface LyricBundle {
@@ -96,6 +101,28 @@ export interface AppSettings {
   appearance: Appearance;
   playQuality: Quality;
   downloadQuality: Quality;
+  appMode: AppMode;
+  thirdPartyResolversEnabled: boolean;
+  thirdPartyMembershipOnly: boolean;
+  reduceMotion: boolean;
+  liquidGlassEnabled: boolean;
+  flowingLightEnabled: boolean;
+  playerTransitionMs: number;
+}
+
+export interface SourceScriptSummary {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  syncRepo: string;
+  declaredPlatforms: Platform[];
+  initError?: string | null;
+  healthyPlatforms: Platform[];
+  avgScore: number;
+  enabled: boolean;
+  origin: string;
 }
 
 export interface SourceSyncSnapshot {
@@ -107,12 +134,78 @@ export interface SourceSyncSnapshot {
   message: string;
 }
 
+export interface ResolverConfig {
+  kind: ResolverKind;
+  enabled: boolean;
+  endpoint: string;
+  credential: string;
+  unmServers: string;
+}
+
+export interface ResolverTestResult {
+  ok: boolean;
+  url?: string | null;
+  httpStatus?: number | null;
+  contentType?: string | null;
+  responseBody?: string | null;
+  responseTruncated: boolean;
+  requestError?: string | null;
+  elapsedMs: number;
+}
+
+export interface PluginSummary {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  apiVersion: number;
+  capabilities: string[];
+  networkDomains: string[];
+  hasAuth: boolean;
+  authType?: string | null;
+  hasCredential: boolean;
+  enabled: boolean;
+  status: 'disabled' | 'enabled' | 'failed';
+  error?: string | null;
+  archiveSha256: string;
+  updatedAt: number;
+}
+
+export interface CollectionSummary {
+  id: string;
+  source: string;
+  kind: 'playlist' | 'ranking' | 'album' | string;
+  title: string;
+  subtitle: string;
+  coverUrl?: string | null;
+  trackCount?: number | null;
+  playCount?: number | null;
+  pluginId?: string | null;
+}
+
+export interface CollectionDetail {
+  summary: CollectionSummary;
+  description: string;
+  tracks: Track[];
+}
+
+export interface DiscoverFeed {
+  featured: CollectionSummary[];
+  playlists: CollectionSummary[];
+  rankings: CollectionSummary[];
+  pluginCollections: CollectionSummary[];
+}
+
 export interface BootstrapResponse {
   settings: AppSettings;
   saved: Track[];
   downloads: DownloadTask[];
   player: PlayerSnapshot;
   sources: SourceSyncSnapshot;
+  sourceList?: SourceScriptSummary[];
+  resolvers?: ResolverConfig[];
+  plugins?: PluginSummary[];
   openApiUrl?: string | null;
   openApiToken?: string | null;
   version: string;
@@ -124,7 +217,9 @@ export type ServerEvent =
   | { type: 'download_removed'; payload: { ids: string[] } }
   | { type: 'saved_updated'; payload: { count: number } }
   | { type: 'settings'; payload: AppSettings }
-  | { type: 'sources'; payload: SourceSyncSnapshot };
+  | { type: 'sources'; payload: SourceSyncSnapshot }
+  | { type: 'resolvers_updated' }
+  | { type: 'plugins_updated' };
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -136,7 +231,16 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
-    throw new Error(text || `HTTP ${resp.status}`);
+    let message = text;
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown };
+      if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+        message = parsed.error;
+      }
+    } catch {
+      // keep raw text fallback
+    }
+    throw new Error(message || `HTTP ${resp.status}`);
   }
   if (resp.status === 204) {
     return undefined as T;
@@ -205,8 +309,92 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ detail }),
     }),
+  listSources: () =>
+    jsonFetch<{ snapshot: SourceSyncSnapshot; sources: SourceScriptSummary[] }>('/api/sources'),
   syncSources: () =>
-    jsonFetch<{ snapshot: SourceSyncSnapshot }>('/api/sources/sync', { method: 'POST' }),
+    jsonFetch<{ snapshot: SourceSyncSnapshot; sources: SourceScriptSummary[] }>(
+      '/api/sources/sync',
+      { method: 'POST' },
+    ),
+  importLxScript: (filename: string, script: string) =>
+    jsonFetch<{
+      ok: boolean;
+      source: SourceScriptSummary;
+      sources: SourceScriptSummary[];
+      snapshot: SourceSyncSnapshot;
+    }>('/api/sources/import', {
+      method: 'POST',
+      body: JSON.stringify({ filename, script }),
+    }),
+  toggleLxScript: (id: string, enabled: boolean) =>
+    jsonFetch<{
+      ok: boolean;
+      sources: SourceScriptSummary[];
+      snapshot: SourceSyncSnapshot;
+    }>(`/api/sources/${encodeURIComponent(id)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteLxScript: (id: string) =>
+    jsonFetch<{
+      ok: boolean;
+      sources: SourceScriptSummary[];
+      snapshot: SourceSyncSnapshot;
+    }>(`/api/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listResolvers: () => jsonFetch<{ resolvers: ResolverConfig[] }>('/api/resolvers'),
+  updateResolver: (config: ResolverConfig) =>
+    jsonFetch<{ resolvers: ResolverConfig[] }>(
+      `/api/resolvers/${encodeURIComponent(config.kind)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(config),
+      },
+    ),
+  testResolver: (config: ResolverConfig, songId?: string, quality?: Quality) =>
+    jsonFetch<ResolverTestResult>('/api/resolvers/test', {
+      method: 'POST',
+      body: JSON.stringify({ config, songId, quality }),
+    }),
+  listPlugins: () => jsonFetch<{ plugins: PluginSummary[] }>('/api/plugins'),
+  installPlugin: (archiveBase64: string) =>
+    jsonFetch<{ ok: boolean; plugin: PluginSummary; plugins: PluginSummary[] }>(
+      '/api/plugins/install',
+      {
+        method: 'POST',
+        body: JSON.stringify({ archiveBase64 }),
+      },
+    ),
+  togglePlugin: (id: string, enabled: boolean) =>
+    jsonFetch<{ ok: boolean; plugins: PluginSummary[] }>(
+      `/api/plugins/${encodeURIComponent(id)}/toggle`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      },
+    ),
+  uninstallPlugin: (id: string) =>
+    jsonFetch<{ ok: boolean; plugins: PluginSummary[] }>(
+      `/api/plugins/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  setPluginCredential: (id: string, token: string | null) =>
+    jsonFetch<{ ok: boolean; plugins: PluginSummary[] }>(
+      `/api/plugins/${encodeURIComponent(id)}/credential`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ token }),
+      },
+    ),
+  pluginDiagnostics: (id: string) =>
+    jsonFetch<{ lines: string[] }>(`/api/plugins/${encodeURIComponent(id)}/diagnostics`),
+  listLocalTracks: () => jsonFetch<{ tracks: Track[] }>('/api/local/tracks'),
+  scanLocalTracks: () => jsonFetch<{ tracks: Track[] }>('/api/local/scan', { method: 'POST' }),
+  streamingDiscover: () => jsonFetch<DiscoverFeed>('/api/streaming/discover'),
+  streamingRankings: () => jsonFetch<{ rankings: CollectionSummary[] }>('/api/streaming/rankings'),
+  streamingCollectionDetail: (source: string, kind: string, id: string) =>
+    jsonFetch<CollectionDetail>(
+      `/api/streaming/collection/${encodeURIComponent(source)}/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
+    ),
   updateSettings: (patch: Partial<AppSettings>) =>
     jsonFetch<AppSettings>('/api/settings', {
       method: 'PUT',

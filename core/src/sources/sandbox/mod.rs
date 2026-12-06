@@ -366,6 +366,8 @@ mod tests {
             updated_at: now_millis(),
             declared_platforms: Vec::new(),
             init_error: None,
+            enabled: true,
+            origin: "imported".into(),
         }
     }
 
@@ -391,6 +393,8 @@ mod tests {
             str_media_mid: None,
             song_id: None,
             lrc_url: None,
+            local_path: None,
+            plugin_id: None,
         }
     }
 

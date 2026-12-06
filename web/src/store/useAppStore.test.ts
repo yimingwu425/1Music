@@ -109,6 +109,13 @@ function makeBootstrap(overrides: Partial<BootstrapResponse> = {}): BootstrapRes
       appearance: 'dark',
       playQuality: '320k',
       downloadQuality: 'flac24bit',
+      appMode: 'local',
+      thirdPartyResolversEnabled: false,
+      thirdPartyMembershipOnly: false,
+      reduceMotion: false,
+      liquidGlassEnabled: true,
+      flowingLightEnabled: true,
+      playerTransitionMs: 460,
     },
     saved: [],
     downloads: [],
@@ -243,6 +250,13 @@ describe('useAppStore', () => {
           appearance: 'light',
           playQuality: 'flac',
           downloadQuality: '320k',
+          appMode: 'streaming',
+          thirdPartyResolversEnabled: true,
+          thirdPartyMembershipOnly: false,
+          reduceMotion: false,
+          liquidGlassEnabled: true,
+          flowingLightEnabled: true,
+          playerTransitionMs: 360,
         },
       });
     });
@@ -401,5 +415,74 @@ describe('useAppStore', () => {
     expect(result.current.toasts.some((item) => item.tone === 'error' && item.text.includes('disk full'))).toBe(
       true,
     );
+  });
+
+  it('switches between local and streaming modes and persists resolver/plugin updates', async () => {
+    const mockResolver = {
+      kind: 'meting' as const,
+      enabled: true,
+      endpoint: 'https://meting.example.test/api',
+      credential: '',
+      unmServers: '',
+    };
+    const mockPlugin = {
+      id: 'com.demo.plugin',
+      name: 'Demo Plugin',
+      version: '1.0.0',
+      description: 'Demo',
+      author: '1Music',
+      apiVersion: 1,
+      capabilities: ['search', 'playback'],
+      networkDomains: ['api.example.com'],
+      hasAuth: false,
+      authType: null,
+      hasCredential: false,
+      enabled: true,
+      status: 'enabled' as const,
+      error: null,
+      archiveSha256: 'abc',
+      updatedAt: 1000,
+    };
+
+    vi.spyOn(api, 'updateResolver').mockResolvedValue({
+      resolvers: [mockResolver],
+    });
+    vi.spyOn(api, 'installPlugin').mockResolvedValue({
+      ok: true,
+      plugin: mockPlugin,
+      plugins: [mockPlugin],
+    });
+
+    const { result } = renderHook(() => useAppStore());
+    await waitFor(() => expect(result.current.sources.state).toBe('ready'));
+
+    // Switching to streaming mode updates settings and navigates to discover tab
+    await act(async () => {
+      await result.current.switchAppMode('streaming');
+    });
+    expect(api.updateSettings).toHaveBeenCalledWith({ appMode: 'streaming' });
+    expect(result.current.settings.appMode).toBe('streaming');
+    expect(result.current.tab).toBe('discover');
+
+    // Switching back to local mode navigates from streaming-only tab to local library
+    await act(async () => {
+      await result.current.switchAppMode('local');
+    });
+    expect(api.updateSettings).toHaveBeenCalledWith({ appMode: 'local' });
+    expect(result.current.tab).toBe('local');
+
+    // Saving resolver config refreshes resolver state
+    await act(async () => {
+      await result.current.saveResolverConfig(mockResolver);
+    });
+    expect(result.current.resolvers).toHaveLength(1);
+    expect(result.current.resolvers[0].kind).toBe('meting');
+
+    // Installing a .melox-plugin archive updates plugins list
+    await act(async () => {
+      await result.current.installPluginArchive('UEsDBAoAAAAAA==');
+    });
+    expect(result.current.plugins).toHaveLength(1);
+    expect(result.current.plugins[0].id).toBe('com.demo.plugin');
   });
 });

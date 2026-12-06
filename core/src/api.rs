@@ -1,20 +1,26 @@
 use crate::download::DownloadManager;
-use crate::models::{AppSettingsPatch, Platform, PlayMode, Quality, ServerEvent, Track};
+use crate::local_library::LocalLibrary;
+use crate::models::{
+    AppSettingsPatch, Platform, PlayMode, Quality, ResolverConfig, ResolverKind, ServerEvent, Track,
+};
 use crate::platforms;
 use crate::player::proxy::{stream_handler, StreamProxy};
 use crate::player::PlayerManager;
+use crate::plugins::PluginManager;
+use crate::resolvers::ResolverManager;
 use crate::security::{
     build_cors_layer, local_origin_guard_middleware, security_headers_middleware,
 };
 use crate::sources::SourceManager;
 use crate::storage::Storage;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
 use futures_util::stream::Stream;
 use reqwest::Client;
 use serde::Deserialize;
@@ -33,6 +39,9 @@ pub struct AppState {
     pub client: Client,
     pub storage: Arc<Storage>,
     pub sources: Arc<SourceManager>,
+    pub resolvers: Arc<ResolverManager>,
+    pub plugins: Arc<PluginManager>,
+    pub local_library: Arc<LocalLibrary>,
     pub player: Arc<PlayerManager>,
     pub downloads: Arc<DownloadManager>,
     pub proxy: Arc<StreamProxy>,
@@ -108,6 +117,40 @@ struct RemoveDownloadsRequest {
     ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportLxScriptRequest {
+    #[serde(default)]
+    filename: String,
+    script: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToggleEnabledRequest {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestResolverRequest {
+    config: ResolverConfig,
+    #[serde(default)]
+    song_id: Option<String>,
+    #[serde(default)]
+    quality: Option<Quality>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallPluginRequest {
+    archive_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginCredentialRequest {
+    token: Option<String>,
+}
+
 pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
     let proxy_router = Router::new()
         .route("/api/stream/{token}", get(stream_handler))
@@ -137,6 +180,33 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         .route("/api/sources", get(get_sources))
         .route("/api/sources/sync", post(sync_sources))
         .route("/api/sources/probe", post(probe_sources))
+        .route(
+            "/api/sources/import",
+            post(import_lx_script).layer(axum::extract::DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
+        .route("/api/sources/{id}/toggle", post(toggle_lx_script))
+        .route("/api/sources/{id}", delete(delete_lx_script))
+        .route("/api/resolvers", get(list_resolvers))
+        .route("/api/resolvers/{kind}", put(update_resolver))
+        .route("/api/resolvers/test", post(test_resolver))
+        .route("/api/plugins", get(list_plugins))
+        .route(
+            "/api/plugins/install",
+            post(install_plugin).layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
+        .route("/api/plugins/{id}/toggle", post(toggle_plugin))
+        .route("/api/plugins/{id}", delete(uninstall_plugin))
+        .route("/api/plugins/{id}/credential", put(set_plugin_credential))
+        .route("/api/plugins/{id}/diagnostics", get(plugin_diagnostics))
+        .route("/api/local/tracks", get(list_local_tracks))
+        .route("/api/local/scan", post(scan_local_tracks))
+        .route("/api/local/cover/{id}", get(get_local_cover))
+        .route("/api/streaming/discover", get(streaming_discover))
+        .route("/api/streaming/rankings", get(streaming_rankings))
+        .route(
+            "/api/streaming/collection/{source}/{kind}/{id}",
+            get(streaming_collection_detail),
+        )
         .route("/api/settings", get(get_settings).put(update_settings))
         .with_state(state)
         .merge(proxy_router)
@@ -174,6 +244,8 @@ async fn bootstrap(State(st): State<AppState>) -> Json<Value> {
         "player": st.player.snapshot(),
         "sources": st.sources.snapshot(),
         "sourceList": st.sources.list_summaries(),
+        "resolvers": st.resolvers.list_configs(),
+        "plugins": st.plugins.list_summaries(),
         "openApiUrl": st.openapi_addr,
         "openApiToken": st.openapi_token,
         "version": env!("CARGO_PKG_VERSION"),
@@ -203,14 +275,33 @@ async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Jso
     if query.is_empty() {
         return Json(json!({ "tracks": [], "query": "" }));
     }
-    let platform = q.platform.as_deref().and_then(|p| {
-        if p == "all" || p.is_empty() {
-            None
-        } else {
-            Platform::parse(p)
+    let platform_raw = q.platform.as_deref().unwrap_or("all");
+    if platform_raw == "plugin" {
+        let tracks = st.plugins.search_all(query, q.page, q.limit).await;
+        return Json(json!({
+            "query": query,
+            "platform": "plugin",
+            "tracks": tracks,
+        }));
+    }
+    let platform = if platform_raw == "all" || platform_raw.is_empty() {
+        None
+    } else {
+        Platform::parse(platform_raw).filter(Platform::is_built_in_online)
+    };
+    let (mut tracks, plugin_tracks) = tokio::join!(
+        platforms::aggregate_search(&st.client, query, platform, q.page, q.limit),
+        async {
+            if platform.is_none() {
+                st.plugins.search_all(query, q.page, 10).await
+            } else {
+                Vec::new()
+            }
         }
-    });
-    let tracks = platforms::aggregate_search(&st.client, query, platform, q.page, q.limit).await;
+    );
+    if !plugin_tracks.is_empty() {
+        tracks.extend(plugin_tracks);
+    }
     Json(json!({
         "query": query,
         "platform": platform.map(|p| p.as_str()).unwrap_or("all"),
@@ -369,6 +460,291 @@ async fn probe_sources(State(st): State<AppState>) -> Json<Value> {
     }))
 }
 
+async fn import_lx_script(
+    State(st): State<AppState>,
+    Json(req): Json<ImportLxScriptRequest>,
+) -> impl IntoResponse {
+    match st
+        .sources
+        .import_custom_script(&req.filename, req.script)
+        .await
+    {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "source": summary,
+                "sources": st.sources.list_summaries(),
+                "snapshot": st.sources.snapshot(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn toggle_lx_script(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleEnabledRequest>,
+) -> impl IntoResponse {
+    match st.sources.set_script_enabled(&id, req.enabled).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "sources": st.sources.list_summaries(),
+                "snapshot": st.sources.snapshot(),
+            })),
+        )
+            .into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_lx_script(State(st): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match st.sources.delete_script(&id).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "sources": st.sources.list_summaries(),
+                "snapshot": st.sources.snapshot(),
+            })),
+        )
+            .into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_resolvers(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({ "resolvers": st.resolvers.list_configs() }))
+}
+
+async fn update_resolver(
+    State(st): State<AppState>,
+    Path(kind_str): Path<String>,
+    Json(mut cfg): Json<ResolverConfig>,
+) -> impl IntoResponse {
+    let Some(kind) = ResolverKind::parse(&kind_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unknown resolver kind" })),
+        )
+            .into_response();
+    };
+    cfg.kind = kind;
+    match st.resolvers.update_config(cfg) {
+        Ok(list) => (StatusCode::OK, Json(json!({ "resolvers": list }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn test_resolver(
+    State(st): State<AppState>,
+    Json(req): Json<TestResolverRequest>,
+) -> Json<Value> {
+    let quality = req.quality.unwrap_or(Quality::Mp3320k);
+    let result = st
+        .resolvers
+        .test_config(&req.config, req.song_id.as_deref(), quality)
+        .await;
+    Json(json!(result))
+}
+
+async fn list_plugins(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({ "plugins": st.plugins.list_summaries() }))
+}
+
+async fn install_plugin(
+    State(st): State<AppState>,
+    Json(req): Json<InstallPluginRequest>,
+) -> impl IntoResponse {
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(req.archive_base64.trim()) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid base64 archive: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    match st.plugins.install_archive(bytes).await {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "plugin": summary,
+                "plugins": st.plugins.list_summaries(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn toggle_plugin(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleEnabledRequest>,
+) -> impl IntoResponse {
+    match st.plugins.set_enabled(&id, req.enabled) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "plugins": st.plugins.list_summaries() })),
+        )
+            .into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn uninstall_plugin(State(st): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match st.plugins.uninstall(&id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "plugins": st.plugins.list_summaries() })),
+        )
+            .into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn set_plugin_credential(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PluginCredentialRequest>,
+) -> impl IntoResponse {
+    match st.plugins.set_credential(&id, req.token.as_deref()) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "plugins": st.plugins.list_summaries() })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "plugin not found" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn plugin_diagnostics(State(st): State<AppState>, Path(id): Path<String>) -> Json<Value> {
+    Json(json!({ "lines": st.plugins.diagnostics(&id) }))
+}
+
+async fn list_local_tracks(State(st): State<AppState>) -> Json<Value> {
+    let local = st.local_library.clone();
+    let tracks = tokio::task::spawn_blocking(move || local.list_tracks())
+        .await
+        .unwrap_or_default();
+    Json(json!({ "tracks": tracks }))
+}
+
+async fn scan_local_tracks(State(st): State<AppState>) -> Json<Value> {
+    let local = st.local_library.clone();
+    let tracks = tokio::task::spawn_blocking(move || local.scan())
+        .await
+        .unwrap_or_default();
+    Json(json!({ "tracks": tracks }))
+}
+
+async fn get_local_cover(State(st): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let local = st.local_library.clone();
+    let found = tokio::task::spawn_blocking(move || local.read_cover(&id))
+        .await
+        .ok()
+        .flatten();
+    match found {
+        Some((bytes, mime)) => {
+            let safe_mime = match mime.trim().to_ascii_lowercase().as_str() {
+                "image/jpeg" | "image/jpg" => "image/jpeg",
+                "image/png" => "image/png",
+                "image/webp" => "image/webp",
+                "image/gif" => "image/gif",
+                _ => "application/octet-stream",
+            };
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(safe_mime));
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            );
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "cover not found").into_response(),
+    }
+}
+
+async fn streaming_discover(State(st): State<AppState>) -> Json<Value> {
+    let plugin_collections = st.plugins.home_collections().await;
+    let feed = platforms::discover::fetch_discover_feed(&st.client, plugin_collections).await;
+    Json(json!(feed))
+}
+
+async fn streaming_rankings(State(st): State<AppState>) -> Json<Value> {
+    let (mut rankings, plugin_collections) = tokio::join!(
+        platforms::discover::fetch_wy_rankings(&st.client),
+        st.plugins.home_collections()
+    );
+    for c in plugin_collections {
+        if c.kind == "ranking" {
+            rankings.push(c);
+        }
+    }
+    Json(json!({ "rankings": rankings }))
+}
+
+async fn streaming_collection_detail(
+    State(st): State<AppState>,
+    Path((source, kind, id)): Path<(String, String, String)>,
+) -> impl IntoResponse {
+    if source.starts_with("plugin:") {
+        match st.plugins.collection_detail(&source, &kind, &id).await {
+            Ok(detail) => (StatusCode::OK, Json(json!(detail))).into_response(),
+            Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+        }
+    } else {
+        match platforms::discover::fetch_wy_playlist_detail(&st.client, &id, &kind).await {
+            Ok(detail) => (StatusCode::OK, Json(json!(detail))).into_response(),
+            Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response(),
+        }
+    }
+}
+
 async fn get_settings(State(st): State<AppState>) -> Json<Value> {
     Json(json!(st.storage.get_settings()))
 }
@@ -402,11 +778,17 @@ mod tests {
         let client = Client::new();
         let (tx, _rx) = broadcast::channel(64);
         let sources = SourceManager::new(client.clone(), storage.clone(), tx.clone());
+        let resolvers = ResolverManager::new(storage.clone(), tx.clone());
+        let plugins = PluginManager::new(storage.clone(), tx.clone());
+        let local_library = LocalLibrary::new(storage.clone());
         let proxy = StreamProxy::new(client.clone());
         let player = PlayerManager::new(
             client.clone(),
             storage.clone(),
             sources.clone(),
+            resolvers.clone(),
+            plugins.clone(),
+            local_library.clone(),
             proxy.clone(),
             tx.clone(),
         );
@@ -417,6 +799,9 @@ mod tests {
             client: client.clone(),
             storage,
             sources,
+            resolvers,
+            plugins,
+            local_library,
             player,
             downloads,
             proxy,

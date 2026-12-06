@@ -401,6 +401,8 @@ pub async fn sync_single_repo(
             updated_at: now,
             declared_platforms: Vec::new(),
             init_error: None,
+            enabled: true,
+            origin: "synced".into(),
         };
         if let Ok(outcome) = storage.upsert_source_script(&record) {
             match outcome {

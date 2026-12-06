@@ -1,12 +1,17 @@
-import { useEffect, useMemo, useRef } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   ChevronDown,
   Download,
   Heart,
-  Loader2,
   Music,
-  Pause,
-  Play,
   SkipBack,
   SkipForward,
   Volume1,
@@ -20,17 +25,23 @@ import {
   type Track,
 } from '../api/client';
 import type { Language, TranslationKey } from '../i18n';
+import { FlowingLightCanvas } from '../components/FlowingLightCanvas';
 import { PlaybackErrorBanner } from '../components/PlaybackErrorBanner';
+import { PlayPauseMorphButton } from '../components/PlayPauseMorphButton';
 import { QualityPopover } from '../components/QualityPopover';
 import { ScrubBar } from '../components/ScrubBar';
+import { useSharedArtwork } from '../motion/sharedArtworkStore';
+import { SpringDriver, playerSettleSpring } from '../motion/spring';
 
 interface ParsedLyricLine {
   time: number;
+  endTime: number;
   text: string;
   trans?: string;
 }
 
 const TIMESTAMP_RE = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+const WORD_TAG_RE = /<\d+,\d+(?:,\d+)?>/g;
 
 function parseLrcRaw(raw: string): Array<{ time: number; text: string }> {
   if (!raw) return [];
@@ -52,7 +63,7 @@ function parseLrcRaw(raw: string): Array<{ time: number; text: string }> {
       times.push(min * 60 + sec + frac);
     }
     if (times.length === 0) continue;
-    const text = line.replace(TIMESTAMP_RE, '').trim();
+    const text = line.replace(TIMESTAMP_RE, '').replace(WORD_TAG_RE, '').trim();
     if (!text) continue;
     for (const time of times) {
       entries.push({ time, text });
@@ -66,9 +77,13 @@ function mergeLyrics(lyric: string, tlyric: string): ParsedLyricLine[] {
   const main = parseLrcRaw(lyric);
   if (main.length === 0) return [];
   const trans = parseLrcRaw(tlyric);
-  if (trans.length === 0) return main;
 
-  return main.map((line) => {
+  return main.map((line, i) => {
+    const nextTime = main[i + 1]?.time ?? line.time + 5.5;
+    const endTime = Math.max(line.time + 0.6, Math.min(nextTime, line.time + 12));
+    if (trans.length === 0) {
+      return { ...line, endTime };
+    }
     let bestMatch: { time: number; text: string } | null = null;
     let bestDiff = 0.55;
     for (const candidate of trans) {
@@ -78,7 +93,7 @@ function mergeLyrics(lyric: string, tlyric: string): ParsedLyricLine[] {
         bestMatch = candidate;
       }
     }
-    return bestMatch ? { ...line, trans: bestMatch.text } : line;
+    return bestMatch ? { ...line, endTime, trans: bestMatch.text } : { ...line, endTime };
   });
 }
 
@@ -90,6 +105,10 @@ export interface PlayDetailViewProps {
   language: Language;
   playQuality: Quality;
   downloadQuality: Quality;
+  flowingLightEnabled: boolean;
+  reduceMotion: boolean;
+  transitionMs: number;
+  onTransitionProgress?: (p: number) => void;
   onClose: () => void;
   onTogglePlay: () => void;
   onPrev: () => void;
@@ -113,6 +132,10 @@ export function PlayDetailView({
   language,
   playQuality,
   downloadQuality,
+  flowingLightEnabled,
+  reduceMotion,
+  transitionMs,
+  onTransitionProgress,
   onClose,
   onTogglePlay,
   onPrev,
@@ -129,10 +152,135 @@ export function PlayDetailView({
 }: PlayDetailViewProps) {
   const track = player.track;
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const dragStartYRef = useRef<number | null>(null);
+  const dragStartProgressRef = useRef(1);
+  const activePointerIdRef = useRef<number | null>(null);
+  const progressRef = useRef(0);
+  const closingRef = useRef(false);
+  const prevActiveIndexRef = useRef(-1);
+  const [scrollDir, setScrollDir] = useState<1 | -1>(1);
+  const { registerAnchor, hiddenKeys, flyArtwork } = useSharedArtwork();
+
+  const applyMasterProgress = useCallback(
+    (p: number) => {
+      const clamped = Math.max(0, Math.min(1, p));
+      progressRef.current = clamped;
+      onTransitionProgress?.(clamped);
+      const el = overlayRef.current;
+      if (el) {
+        const dy = (1 - clamped) * 56;
+        const scale = 0.96 + clamped * 0.04;
+        const radius = (1 - clamped) * 28;
+        el.style.opacity = clamped.toFixed(4);
+        el.style.transform = `translate3d(0, ${dy.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
+        el.style.borderRadius = `${radius.toFixed(1)}px`;
+      }
+    },
+    [onTransitionProgress],
+  );
+
+  const driverRef = useRef<SpringDriver | null>(null);
+
+  // Set initial frame synchronously before paint to prevent a 1-frame full-opacity flash
+  useLayoutEffect(() => {
+    applyMasterProgress(reduceMotion ? 1 : 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Mount entrance spring + shared artwork morph from PlayBar + modal focus
+  useEffect(() => {
+    overlayRef.current?.focus({ preventScroll: true });
+    const driver = new SpringDriver(reduceMotion ? 1 : 0, applyMasterProgress);
+    driverRef.current = driver;
+    if (track?.picUrl) {
+      flyArtwork({
+        fromKey: 'mini-player-artwork',
+        toKey: 'detail-hero-artwork',
+        imageUrl: track.picUrl,
+        fromRadius: 8,
+        toRadius: 16,
+        durationMs: transitionMs,
+        reduceMotion,
+      });
+    }
+    driver.animateTo(1, playerSettleSpring(transitionMs), { reduceMotion });
+
+    return () => {
+      driver.stop();
+      onTransitionProgress?.(0);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const trackPicUrl = track?.picUrl ?? '';
+
+  const triggerClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    if (trackPicUrl) {
+      flyArtwork({
+        fromKey: 'detail-hero-artwork',
+        toKey: 'mini-player-artwork',
+        imageUrl: trackPicUrl,
+        fromRadius: 16,
+        toRadius: 8,
+        durationMs: Math.round(transitionMs * 0.85),
+        reduceMotion,
+      });
+    }
+    const driver = driverRef.current;
+    if (!driver || reduceMotion) {
+      applyMasterProgress(0);
+      onClose();
+      return;
+    }
+    driver.setValue(progressRef.current);
+    driver.animateTo(0, playerSettleSpring(Math.round(transitionMs * 0.85)), {
+      onComplete: () => {
+        onClose();
+      },
+    });
+  }, [applyMasterProgress, flyArtwork, onClose, reduceMotion, trackPicUrl, transitionMs]);
+
+  // Interactive drag-down-to-dismiss on the top pill handle (SeekableTransitionState equivalent)
+  const handleDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (closingRef.current || e.button !== 0 || activePointerIdRef.current !== null) return;
+    activePointerIdRef.current = e.pointerId;
+    dragStartYRef.current = e.clientY;
+    dragStartProgressRef.current = progressRef.current;
+    driverRef.current?.setValue(progressRef.current);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleDragMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragStartYRef.current === null || activePointerIdRef.current !== e.pointerId) return;
+    const dy = Math.max(0, e.clientY - dragStartYRef.current);
+    const nextProgress = Math.max(0, Math.min(1, dragStartProgressRef.current - dy / 340));
+    driverRef.current?.setValue(nextProgress);
+    applyMasterProgress(nextProgress);
+  };
+
+  const handleDragEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragStartYRef.current === null || activePointerIdRef.current !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    activePointerIdRef.current = null;
+    dragStartYRef.current = null;
+    if (progressRef.current < 0.72) {
+      triggerClose();
+    } else {
+      driverRef.current?.setValue(progressRef.current);
+      driverRef.current?.animateTo(1, playerSettleSpring(Math.round(transitionMs * 0.75)), {
+        reduceMotion,
+      });
+    }
+  };
 
   const lines = useMemo(
-    () => mergeLyrics(player.lyric.lyric, player.lyric.tlyric),
-    [player.lyric.lyric, player.lyric.tlyric],
+    () => mergeLyrics(player.lyric.lyric || player.lyric.lxlyric, player.lyric.tlyric),
+    [player.lyric.lyric, player.lyric.lxlyric, player.lyric.tlyric],
   );
 
   const plainFallbackLines = useMemo(() => {
@@ -157,12 +305,20 @@ export function PlayDetailView({
   }, [lines, progress]);
 
   useEffect(() => {
+    prevActiveIndexRef.current = -1;
+  }, [track?.id]);
+
+  useEffect(() => {
+    if (activeIndex >= 0 && prevActiveIndexRef.current >= 0 && activeIndex !== prevActiveIndexRef.current) {
+      setScrollDir(activeIndex > prevActiveIndexRef.current ? 1 : -1);
+    }
+    prevActiveIndexRef.current = activeIndex;
     if (activeIndex < 0) return;
     activeLineRef.current?.scrollIntoView({
-      behavior: 'smooth',
+      behavior: reduceMotion ? 'auto' : 'smooth',
       block: 'center',
     });
-  }, [activeIndex, track?.id]);
+  }, [activeIndex, track?.id, reduceMotion]);
 
   if (!track) return null;
 
@@ -174,35 +330,62 @@ export function PlayDetailView({
       : displayQuality === 'flac'
         ? 'LOSSLESS · FLAC'
         : `${qualityLabel(displayQuality)} · ${t(`search.platform.${track.source}` as TranslationKey)}`;
+  const heroHidden = hiddenKeys.has('detail-hero-artwork');
+  const safeBgUrl = track.picUrl ? `url("${track.picUrl.replace(/"/g, '\\"')}")` : undefined;
 
   return (
     <div
+      ref={overlayRef}
       className="play-detail-overlay"
       role="dialog"
       aria-modal="true"
       aria-label={track.name}
+      tabIndex={-1}
       data-testid="play-detail-overlay"
     >
-      {track.picUrl && (
-        <>
-          <div
-            className="play-detail-bg play-detail-bg-a"
-            style={{ backgroundImage: `url(${track.picUrl})` }}
-            aria-hidden="true"
-          />
-          <div
-            className="play-detail-bg play-detail-bg-b"
-            style={{ backgroundImage: `url(${track.picUrl})` }}
-            aria-hidden="true"
-          />
-        </>
+      {/* Audio-reactive WebGL2 Flowing Light shader background (with blurred artwork fallback) */}
+      {flowingLightEnabled ? (
+        <FlowingLightCanvas
+          artworkUrl={track.picUrl}
+          seed={`${track.name}-${track.singer}`}
+          isPlaying={player.status === 'playing'}
+          enabled={flowingLightEnabled}
+          reduceMotion={reduceMotion}
+        />
+      ) : (
+        safeBgUrl && (
+          <>
+            <div
+              className="play-detail-bg play-detail-bg-a"
+              style={{ backgroundImage: safeBgUrl }}
+              aria-hidden="true"
+            />
+            <div
+              className="play-detail-bg play-detail-bg-b"
+              style={{ backgroundImage: safeBgUrl }}
+              aria-hidden="true"
+            />
+          </>
+        )
       )}
       <div className="play-detail-veil" aria-hidden="true" />
+
+      {/* Interactive drag-down handle bar */}
+      <div
+        className="play-detail-drag-zone"
+        onPointerDown={handleDragStart}
+        onPointerMove={handleDragMove}
+        onPointerUp={handleDragEnd}
+        onPointerCancel={handleDragEnd}
+        title={t('player.closeDetail')}
+      >
+        <span className="play-detail-grabber" aria-hidden="true" />
+      </div>
 
       <button
         type="button"
         className="play-detail-close"
-        onClick={onClose}
+        onClick={triggerClose}
         title={t('player.closeDetail')}
         aria-label={t('player.closeDetail')}
         data-testid="play-detail-close"
@@ -226,12 +409,19 @@ export function PlayDetailView({
 
       <div className="play-detail-content">
         <div className="detail-left-column">
-          <div className={`detail-artwork${player.status !== 'playing' ? ' paused' : ''}`}>
-            {track.picUrl ? (
-              <img src={track.picUrl} alt={track.name} />
-            ) : (
-              <Music size={64} strokeWidth={1.25} style={{ opacity: 0.4 }} />
-            )}
+          {/* Outer shadow box stays separate from shared artwork image to prevent transition halos */}
+          <div className={`detail-artwork-shadow${player.status !== 'playing' ? ' paused' : ''}`}>
+            <div
+              ref={(el) => registerAnchor('detail-hero-artwork', el)}
+              className="detail-artwork"
+              style={{ opacity: heroHidden ? 0 : 1 }}
+            >
+              {track.picUrl ? (
+                <img src={track.picUrl} alt={track.name} />
+              ) : (
+                <Music size={64} strokeWidth={1.25} style={{ opacity: 0.4 }} />
+              )}
+            </div>
           </div>
 
           <div className="detail-header-row">
@@ -301,20 +491,15 @@ export function PlayDetailView({
               <SkipBack size={26} strokeWidth={1.6} fill="currentColor" />
             </button>
 
-            <button
-              type="button"
+            <PlayPauseMorphButton
+              isPlaying={player.status === 'playing'}
+              isResolving={player.status === 'resolving'}
+              reduceMotion={reduceMotion}
+              size="detail"
               className="detail-transport-btn primary"
               onClick={onTogglePlay}
-              aria-label={player.status === 'playing' ? 'Pause' : 'Play'}
-            >
-              {player.status === 'resolving' ? (
-                <Loader2 size={32} strokeWidth={2} className="spin-icon" />
-              ) : player.status === 'playing' ? (
-                <Pause size={36} strokeWidth={1.5} fill="currentColor" />
-              ) : (
-                <Play size={36} strokeWidth={1.5} fill="currentColor" style={{ marginLeft: 3 }} />
-              )}
-            </button>
+              testId="detail-play-btn"
+            />
 
             <button
               type="button"
@@ -339,27 +524,57 @@ export function PlayDetailView({
           </div>
         </div>
 
+        {/* Apple Music / MeloX Cascade Staggered Optical-Depth Lyrics */}
         <div className="lyric-scroll" data-testid="lyric-scroll">
           {lines.length > 0 ? (
             lines.map((line, idx) => {
-              const dist = Math.abs(idx - activeIndex);
-              const depthClass =
-                dist === 0
-                  ? 'active'
-                  : dist === 1
-                    ? 'near'
-                    : dist === 2
-                      ? 'mid'
-                      : 'far';
+              const signedDist = idx - activeIndex;
+              const dist = Math.abs(signedDist);
+              const isActive = dist === 0;
+              // Continuous optical depth blur (MeloXIOSLyricsPanel distanceBlur)
+              const blurPx = isActive ? 0 : Math.min(3.8, 0.55 + dist * 0.72);
+              // Staggered cascade delay along scroll direction
+              const cascadeIndex = scrollDir > 0 ? Math.max(0, signedDist + 1) : Math.max(0, -signedDist + 1);
+              const cascadeDelayMs = reduceMotion ? 0 : Math.min(180, cascadeIndex * 28);
+              // Active line sweep glow progress
+              const linePct = isActive
+                ? Math.max(
+                    0,
+                    Math.min(100, ((progress - line.time) / Math.max(0.4, line.endTime - line.time)) * 100),
+                  )
+                : 0;
+              const depthClass = isActive
+                ? 'active'
+                : dist === 1
+                  ? 'near'
+                  : dist === 2
+                    ? 'mid'
+                    : 'far';
+
               return (
                 <button
                   key={`${line.time}-${idx}`}
-                  ref={dist === 0 ? activeLineRef : undefined}
+                  ref={isActive ? activeLineRef : undefined}
                   type="button"
                   className={`lyric-line ${depthClass}`}
+                  style={
+                    {
+                      '--lyric-blur': `${blurPx.toFixed(2)}px`,
+                      transitionDelay: `${cascadeDelayMs}ms`,
+                    } as React.CSSProperties
+                  }
                   onClick={() => onSeek(line.time)}
                 >
-                  <span>{line.text}</span>
+                  <span
+                    className={isActive ? 'lyric-active-sweep' : undefined}
+                    style={
+                      isActive
+                        ? ({ '--sweep-pct': `${linePct.toFixed(1)}%` } as React.CSSProperties)
+                        : undefined
+                    }
+                  >
+                    {line.text}
+                  </span>
                   {line.trans && <span className="lyric-trans">{line.trans}</span>}
                 </button>
               );

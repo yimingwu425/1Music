@@ -1,3 +1,4 @@
+pub mod discover;
 pub mod kg;
 pub mod kw;
 pub mod matcher;
@@ -38,6 +39,7 @@ pub async fn search_platform(
             Platform::Tx => tx::search(client, query, page, limit).await,
             Platform::Wy => wy::search(client, query, page, limit).await,
             Platform::Mg => mg::search(client, query, page, limit).await,
+            Platform::Local | Platform::Plugin => Ok(Vec::new()),
         }
     };
     match tokio::time::timeout(Duration::from_millis(3_500), fut).await {
@@ -94,6 +96,7 @@ pub async fn fetch_lyric(client: &Client, track: &Track) -> LyricBundle {
             Platform::Tx => tx::fetch_lyric(client, track).await,
             Platform::Wy => wy::fetch_lyric(client, track).await,
             Platform::Mg => mg::fetch_lyric(client, track).await,
+            Platform::Local | Platform::Plugin => Ok(LyricBundle::default()),
         }
     };
     match tokio::time::timeout(Duration::from_secs(6), fut).await {

@@ -161,6 +161,8 @@ pub async fn search(
             str_media_mid: None,
             song_id: Some(songmid),
             lrc_url: None,
+            local_path: None,
+            plugin_id: None,
         });
     }
 

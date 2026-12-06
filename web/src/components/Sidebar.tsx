@@ -1,33 +1,83 @@
-import { Download, Heart, Search, Settings } from 'lucide-react';
+import {
+  Compass,
+  Download,
+  HardDrive,
+  Heart,
+  Search,
+  Settings,
+  TrendingUp,
+} from 'lucide-react';
+import type { AppMode } from '../api/client';
 import type { NavTab } from '../store/useAppStore';
 import type { TranslationKey } from '../i18n';
+import { ModeSwitcher } from './ModeSwitcher';
 
 interface SidebarProps {
+  mode: AppMode;
   tab: NavTab;
   onSelect: (tab: NavTab) => void;
+  onSwitchMode: (mode: AppMode) => void;
   activeDownloads: number;
   savedCount: number;
+  localCount: number;
+  liquidGlassEnabled: boolean;
   t: (key: TranslationKey) => string;
 }
 
-export function Sidebar({ tab, onSelect, activeDownloads, savedCount, t }: SidebarProps) {
-  const items: Array<{
+export function Sidebar({
+  mode,
+  tab,
+  onSelect,
+  onSwitchMode,
+  activeDownloads,
+  savedCount,
+  localCount,
+  liquidGlassEnabled,
+  t,
+}: SidebarProps) {
+  const localItems: Array<{
     id: NavTab;
     label: string;
     icon: typeof Search;
     badge?: number;
   }> = [
     { id: 'search', label: t('nav.search'), icon: Search },
+    { id: 'local', label: t('nav.local'), icon: HardDrive, badge: localCount || undefined },
     { id: 'downloads', label: t('nav.downloads'), icon: Download, badge: activeDownloads || undefined },
     { id: 'saved', label: t('nav.saved'), icon: Heart, badge: savedCount || undefined },
     { id: 'settings', label: t('nav.settings'), icon: Settings },
   ];
+
+  const streamingItems: Array<{
+    id: NavTab;
+    label: string;
+    icon: typeof Search;
+    badge?: number;
+  }> = [
+    { id: 'discover', label: t('nav.discover'), icon: Compass },
+    { id: 'rankings', label: t('nav.rankings'), icon: TrendingUp },
+    { id: 'search', label: t('nav.search'), icon: Search },
+    { id: 'saved', label: t('nav.saved'), icon: Heart, badge: savedCount || undefined },
+    { id: 'downloads', label: t('nav.downloads'), icon: Download, badge: activeDownloads || undefined },
+    { id: 'settings', label: t('nav.settings'), icon: Settings },
+  ];
+
+  const items = mode === 'streaming' ? streamingItems : localItems;
 
   return (
     <aside className="sidebar" aria-label="Primary navigation">
       <div className="brand-row">
         <img src="/icon.svg" alt="1Music" className="brand-mark" />
         <span className="brand-name">1Music</span>
+      </div>
+
+      <div className="sidebar-mode-slot">
+        <ModeSwitcher
+          mode={mode}
+          liquidGlassEnabled={liquidGlassEnabled}
+          onChange={onSwitchMode}
+          t={t}
+        />
       </div>
 
       <nav className="nav-list">

@@ -143,8 +143,12 @@ fn parse_args() -> CoreConfig {
     cfg
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    if std::env::args().any(|a| a == "--plugin-worker") {
+        let code = onemusic_core::plugins::run_plugin_worker_cli();
+        std::process::exit(code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -154,7 +158,11 @@ async fn main() {
         .init();
 
     let cfg = parse_args();
-    if let Err(err) = run_server(cfg).await {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    if let Err(err) = rt.block_on(run_server(cfg)) {
         eprintln!("1music-core fatal error: {err}");
         std::process::exit(1);
     }

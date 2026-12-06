@@ -9,7 +9,7 @@ import {
 } from '../api/client';
 import type { TranslationKey } from '../i18n';
 
-const PLATFORMS: Array<Platform | 'all'> = ['all', 'kw', 'kg', 'tx', 'wy', 'mg'];
+const BASE_PLATFORMS: Array<Platform | 'all'> = ['all', 'kw', 'kg', 'tx', 'wy', 'mg'];
 
 export interface SearchViewProps {
   query: string;
@@ -20,6 +20,8 @@ export interface SearchViewProps {
   error: string | null;
   currentTrackId: string | null;
   savedIds: Set<string>;
+  hasPlugins?: boolean;
+  isStreamingMode?: boolean;
   inputRef?: RefObject<HTMLInputElement>;
   onQueryChange: (q: string) => void;
   onPlatformChange: (platform: Platform | 'all') => void;
@@ -40,6 +42,8 @@ export function SearchView({
   error,
   currentTrackId,
   savedIds,
+  hasPlugins = false,
+  isStreamingMode = false,
   inputRef: externalRef,
   onQueryChange,
   onPlatformChange,
@@ -50,6 +54,10 @@ export function SearchView({
   onToggleSave,
   t,
 }: SearchViewProps) {
+  const PLATFORMS = useMemo(
+    () => (hasPlugins ? [...BASE_PLATFORMS, 'plugin' as const] : BASE_PLATFORMS),
+    [hasPlugins],
+  );
   const internalRef = useRef<HTMLInputElement>(null);
   const inputRef = externalRef ?? internalRef;
   const [selection, setSelection] = useState<{ results: Track[]; ids: Set<string> }>(() => ({
@@ -117,7 +125,9 @@ export function SearchView({
   if (!hasSearched) {
     return (
       <section className="focal-stage" aria-label={t('nav.search')}>
-        <h1 className="focal-title">{t('search.heroTitle')}</h1>
+        <h1 className="focal-title">
+          {isStreamingMode ? t('search.streamingHeroTitle') : t('search.heroTitle')}
+        </h1>
         <form className="search-capsule" onSubmit={handleSubmit}>
           <Search size={18} strokeWidth={1.8} style={{ color: 'var(--muted)', flexShrink: 0 }} />
           <input
