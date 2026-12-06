@@ -214,24 +214,23 @@ jobs:
       - name: Prepare bilingual release notes
         run: |
           cat > release-notes.md <<'EOF'
-          ## 1Music v0.3.0 — Dual Local/Streaming Modes, Third-Party Source Ecosystem & Motion Engine
+          ## 1Music v0.4.0 — Official Streaming Accounts (NetEase / QQ Music / YouTube Music) & True Dual-Mode Architecture
 
-          本地离线曲库与流媒体双模式切换、完整第三方音源体系（HTTP 解析器 / 隔离沙箱 `.melox-plugin` 插件 / 自定义 LX 脚本）与 MeloX 级物理动效引擎的轻量原生桌面音乐应用（Rust Core + Tauri v2 + React/TS）。
+          真正意义上的双模式桌面音乐播放器：清晰区分 **本地模式（第三方音源 & 本地无损曲库）** 与 **流媒体模式（官方账号直连：网易云音乐 / QQ 音乐 / YouTube Music）**，全部采用纯 Rust 零外部新增依赖实现，并延续 MeloX 级物理动效与 25 MB 极致轻量体积。
 
-          > Lightweight native macOS desktop music app built with **Rust Core + Tauri v2 + React/TypeScript**, now featuring dual Local/Streaming modes, full third-party music source extensibility, and a GPU-accelerated physical motion suite.
+          > Lightweight native macOS desktop music app built with **Rust Core + Tauri v2 + React/TypeScript**, now with official account login and direct streaming for **NetEase Cloud Music, QQ Music, and YouTube Music** alongside the third-party Local Mode workbench.
 
           ### 核心升级 / Highlights
-          - **本地模式 ⇄ 流媒体模式双模式架构 / Dual Local & Streaming Modes**:
-            - **本地模式 (`Local`)**: 保留下载优先无损工作台，新增下载目录本地音频扫描（`lofty` 自动读取元数据/内嵌歌词/封面）与支持 HTTP `Range` 分片定位的离线直连播放；本地模式下优先播放已下载的本地文件。
-            - **流媒体模式 (`Streaming`)**: 切换至发现页（精选/热门歌单/官方榜单）、排行榜、歌单详情页与含第三方插件结果的全网聚合检索。
-          - **完整第三方音源生态 / Third-Party Source System**:
-            - **可配置 HTTP 解析器（Meting / CHKSZ / UNM `/match`）**: 零 Cookie 隔离、Singleflight 并发合并、正负缓存、60s 故障冷却、凭证脱敏与一键连通性测试。
-            - **原生 `.melox-plugin` 隔离沙箱插件**: 独立 `1music-core --plugin-worker` QuickJS 子进程（16 MiB 堆 / 256 KiB 栈 / 8s 看门狗）、公网 IP DNS 固定防 SSRF/重绑定代理、域名白名单、凭据保险库与受限 KV 存储。
-            - **增强型 LX Music 脚本管理**: 保留三仓库自动同步与健康度打分，新增本地 `.js` 导入、单脚本启停/删除以及 QuickJS 沙箱锁定。
-          - **全套 MeloX 物理动效与材质 / Full Physical Motion & Visual Engine**:
-            - WebGL2 音频响应流光背景（FFT 低频采样 + 封面四色量化）、Liquid Glass 液态玻璃材质与指针跟随光学焦点高光、可打断弹簧物理引擎与抛物线越界回弹。
-            - 一镜到底 FLIP 共享封面飞跃转场、播放详情页顶部拖拽跟手关闭 + App Shell 缩放下沉景深舞台、Apple Music 级联景深歌词扫光与防连点抖动播放/暂停形变按钮。
-          - **零新增外部依赖 & 体积严控 / Zero New External Dependencies**: `.dmg` 体积仍严格控制在 **25 MB 以内**。
+          - **流媒体模式（官方账号直连）/ Official Streaming Mode**:
+            - **网易云音乐 (`wy`)**: 内置纯 Rust SVG 二维码扫码登录 + `MUSIC_U` Cookie 登录，直接同步「我喜欢的音乐」、个人自建/收藏歌单、每日推荐歌曲，官方 EAPI 直连无损/高品音源与逐行/翻译歌词。
+            - **QQ 音乐 (`tx`)**: 支持 QQ 扫码、微信扫码与 Cookie 登录，自动完成 OAuth `musicu.fcg` 票据交换，直连个人收藏歌单、`CgiGetDiss` 歌单详情与 `UrlGetVkey` 官方音频流及歌词。
+            - **YouTube Music (`ytm`)**: 支持浏览器 Cookie（`SAPISID` / `__Secure-3PAPISID`）登录与 `SAPISIDHASH` 签名认证，同步个人 Liked Songs 与云端歌单，支持官方 `WEB_REMIX` 搜索与多客户端（`ANDROID_VR` / `IOS` / `WEB_REMIX`）自适应音频流播放。
+            - **专属「我的曲库」与官方发现/榜单/聚合检索**: 流媒体模式下严格屏蔽第三方解析源与非法离线下载入口，顶部栏与错误横幅均支持直达官方账号登录。
+          - **本地模式（第三方音源 & 本地无损曲库）/ Local Mode (Third-Party Sources & Offline Library)**:
+            - 完整保留并隔离第三方音源生态：LX Music 自定义脚本同步/导入、可配置 HTTP 解析器（Meting / CHKSZ / UNM）、`.melox-plugin` QuickJS 隔离沙箱插件，以及本地无损下载与 `Range` 分片离线曲库播放。
+          - **安全与协议加固 / Security & Protocol Hardening**:
+            - 会话凭据采用 SQLite `0o700`/`0o600` 本地权限保护与日志脱敏（`Debug` redaction），二维码轮询按会话加锁防 OAuth 竞态，OAuth 重定向域名严格白名单校验，音频代理区分官方 CDN 与第三方源 SSRF 防护。
+          - **零新增外部依赖 & 体积严控 / Zero New Dependencies**: 纯 Rust 内置 Reed-Solomon 二维码编码器，macOS `.dmg` 体积严格控制在 **25 MB 以内**。
 
           ### 下载说明 / Downloads
           - **macOS (Apple Silicon / M1–M4)**: `1Music-*-macOS-arm64.dmg`
