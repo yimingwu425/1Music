@@ -12,6 +12,9 @@ import {
   Download,
   Heart,
   Music,
+  Repeat,
+  Repeat1,
+  Shuffle,
   SkipBack,
   SkipForward,
   Volume1,
@@ -22,8 +25,10 @@ import {
   formatTime,
   qualityLabel,
   type AppMode,
+  type PlayMode,
   type PlayerSnapshot,
   type Quality,
+  type StreamingAccountStatus,
   type StreamingPlatform,
   type Track,
 } from '../api/client';
@@ -32,9 +37,16 @@ import { FlowingLightCanvas } from '../components/FlowingLightCanvas';
 import { PlaybackErrorBanner } from '../components/PlaybackErrorBanner';
 import { PlayPauseMorphButton } from '../components/PlayPauseMorphButton';
 import { QualityPopover } from '../components/QualityPopover';
+import { QueuePopover } from '../components/QueuePopover';
 import { ScrubBar } from '../components/ScrubBar';
 import { useSharedArtwork } from '../motion/sharedArtworkStore';
 import { SpringDriver, playerSettleSpring } from '../motion/spring';
+
+function nextPlayMode(mode: PlayMode): PlayMode {
+  if (mode === 'listloop') return 'singleloop';
+  if (mode === 'singleloop') return 'shuffle';
+  return 'listloop';
+}
 
 interface ParsedLyricLine {
   time: number;
@@ -103,6 +115,9 @@ function mergeLyrics(lyric: string, tlyric: string): ParsedLyricLine[] {
 export interface PlayDetailViewProps {
   mode: AppMode;
   player: PlayerSnapshot;
+  buffering?: boolean;
+  queue: Track[];
+  streamingAccounts?: StreamingAccountStatus[];
   progress: number;
   duration: number;
   isSaved: boolean;
@@ -118,7 +133,10 @@ export interface PlayDetailViewProps {
   onPrev: () => void;
   onNext: () => void;
   onSeek: (secs: number) => void;
+  onScrubbingChange?: (dragging: boolean) => void;
   onVolume: (vol: number) => void;
+  onChangePlayMode: (mode: PlayMode) => void;
+  onSelectQueueTrack: (track: Track) => void;
   onChangePlayQuality: (q: Quality) => void;
   onChangeDownloadQuality: (q: Quality) => void;
   onToggleSave: (track: Track) => void;
@@ -132,6 +150,9 @@ export interface PlayDetailViewProps {
 export function PlayDetailView({
   mode,
   player,
+  buffering = false,
+  queue,
+  streamingAccounts,
   progress,
   duration,
   isSaved,
@@ -147,7 +168,10 @@ export function PlayDetailView({
   onPrev,
   onNext,
   onSeek,
+  onScrubbingChange,
   onVolume,
+  onChangePlayMode,
+  onSelectQueueTrack,
   onChangePlayQuality,
   onChangeDownloadQuality,
   onToggleSave,
@@ -166,7 +190,9 @@ export function PlayDetailView({
   const progressRef = useRef(0);
   const closingRef = useRef(false);
   const prevActiveIndexRef = useRef(-1);
+  const manualScrollUntilRef = useRef(0);
   const [scrollDir, setScrollDir] = useState<1 | -1>(1);
+  const [previewProgress, setPreviewProgress] = useState<number | null>(null);
   const { registerAnchor, hiddenKeys, flyArtwork } = useSharedArtwork();
 
   const applyMasterProgress = useCallback(
@@ -250,6 +276,19 @@ export function PlayDetailView({
     });
   }, [applyMasterProgress, flyArtwork, onClose, reduceMotion, trackPicUrl, transitionMs]);
 
+  // Smooth spring close on Escape (bubble on document runs after modal/popover capture handlers
+  // and before useAppStore's window fallback)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        triggerClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [triggerClose]);
+
   // Interactive drag-down-to-dismiss on the top pill handle (SeekableTransitionState equivalent)
   const handleDragStart = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (closingRef.current || e.button !== 0 || activePointerIdRef.current !== null) return;
@@ -298,21 +337,24 @@ export function PlayDetailView({
       .filter(Boolean);
   }, [lines.length, player.lyric.lyric]);
 
+  const shownProgress = previewProgress ?? progress;
+
   const activeIndex = useMemo(() => {
     if (lines.length === 0) return -1;
     let idx = 0;
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].time <= progress + 0.15) {
+      if (lines[i].time <= shownProgress + 0.15) {
         idx = i;
       } else {
         break;
       }
     }
     return idx;
-  }, [lines, progress]);
+  }, [lines, shownProgress]);
 
   useEffect(() => {
     prevActiveIndexRef.current = -1;
+    manualScrollUntilRef.current = 0;
   }, [track?.id]);
 
   useEffect(() => {
@@ -321,16 +363,21 @@ export function PlayDetailView({
     }
     prevActiveIndexRef.current = activeIndex;
     if (activeIndex < 0) return;
+    if (Date.now() < manualScrollUntilRef.current) return;
     activeLineRef.current?.scrollIntoView({
       behavior: reduceMotion ? 'auto' : 'smooth',
       block: 'center',
     });
   }, [activeIndex, track?.id, reduceMotion]);
 
+  const pauseAutoScroll = useCallback(() => {
+    manualScrollUntilRef.current = Date.now() + 4000;
+  }, []);
+
   if (!track) return null;
 
   const displayQuality = player.resolvedQuality ?? playQuality;
-  const remaining = Math.max(0, duration - progress);
+  const remaining = Math.max(0, duration - shownProgress);
   const losslessBadge =
     displayQuality === 'flac24bit'
       ? 'HI-RES LOSSLESS'
@@ -339,6 +386,7 @@ export function PlayDetailView({
         : `${qualityLabel(displayQuality)} · ${t(`search.platform.${track.source}` as TranslationKey)}`;
   const heroHidden = hiddenKeys.has('detail-hero-artwork');
   const safeBgUrl = track.picUrl ? `url("${track.picUrl.replace(/"/g, '\\"')}")` : undefined;
+  const playModeLabel = t(`player.playMode.${player.playMode}` as TranslationKey);
 
   return (
     <div
@@ -407,6 +455,7 @@ export function PlayDetailView({
             failure={player.failure}
             track={track}
             language={language}
+            streamingAccounts={streamingAccounts}
             onRetry={onRetry}
             onResync={onResync}
             onDownload={onDownload}
@@ -475,10 +524,13 @@ export function PlayDetailView({
               variant="detail"
               ariaLabel="Seek"
               onChange={onSeek}
+              onPreview={setPreviewProgress}
+              onDragChange={onScrubbingChange}
             />
             <div className="detail-time-row tabular">
-              <span>{formatTime(progress)}</span>
+              <span>{formatTime(shownProgress)}</span>
               <QualityPopover
+                mode={mode}
                 playQuality={playQuality}
                 downloadQuality={downloadQuality}
                 badgeText={losslessBadge}
@@ -495,6 +547,25 @@ export function PlayDetailView({
           <div className="detail-transport">
             <button
               type="button"
+              className={`detail-transport-btn detail-transport-sub${
+                player.playMode !== 'listloop' ? ' active' : ''
+              }`}
+              onClick={() => onChangePlayMode(nextPlayMode(player.playMode))}
+              title={playModeLabel}
+              aria-label={playModeLabel}
+              data-testid="detail-mode-btn"
+            >
+              {player.playMode === 'singleloop' ? (
+                <Repeat1 size={19} strokeWidth={1.85} />
+              ) : player.playMode === 'shuffle' ? (
+                <Shuffle size={19} strokeWidth={1.85} />
+              ) : (
+                <Repeat size={19} strokeWidth={1.85} />
+              )}
+            </button>
+
+            <button
+              type="button"
               className="detail-transport-btn"
               onClick={onPrev}
               aria-label="Previous"
@@ -504,7 +575,7 @@ export function PlayDetailView({
 
             <PlayPauseMorphButton
               isPlaying={player.status === 'playing'}
-              isResolving={player.status === 'resolving'}
+              isResolving={player.status === 'resolving' || buffering}
               reduceMotion={reduceMotion}
               size="detail"
               className="detail-transport-btn primary"
@@ -520,6 +591,15 @@ export function PlayDetailView({
             >
               <SkipForward size={26} strokeWidth={1.6} fill="currentColor" />
             </button>
+
+            <QueuePopover
+              queue={queue}
+              currentTrackId={track.id}
+              queueIndex={player.queueIndex}
+              variant="detail"
+              onSelectTrack={onSelectQueueTrack}
+              t={t}
+            />
           </div>
 
           <div className="detail-volume-row">
@@ -536,7 +616,13 @@ export function PlayDetailView({
         </div>
 
         {/* Apple Music / MeloX Cascade Staggered Optical-Depth Lyrics */}
-        <div className="lyric-scroll" data-testid="lyric-scroll">
+        <div
+          className="lyric-scroll"
+          data-testid="lyric-scroll"
+          onWheel={pauseAutoScroll}
+          onTouchMove={pauseAutoScroll}
+          onPointerDown={pauseAutoScroll}
+        >
           {lines.length > 0 ? (
             lines.map((line, idx) => {
               const signedDist = idx - activeIndex;
@@ -551,7 +637,7 @@ export function PlayDetailView({
               const linePct = isActive
                 ? Math.max(
                     0,
-                    Math.min(100, ((progress - line.time) / Math.max(0.4, line.endTime - line.time)) * 100),
+                    Math.min(100, ((shownProgress - line.time) / Math.max(0.4, line.endTime - line.time)) * 100),
                   )
                 : 0;
               const depthClass = isActive
@@ -574,7 +660,10 @@ export function PlayDetailView({
                       transitionDelay: `${cascadeDelayMs}ms`,
                     } as React.CSSProperties
                   }
-                  onClick={() => onSeek(line.time)}
+                  onClick={() => {
+                    manualScrollUntilRef.current = 0;
+                    onSeek(line.time);
+                  }}
                 >
                   <span
                     className={isActive ? 'lyric-active-sweep' : undefined}

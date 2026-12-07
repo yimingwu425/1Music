@@ -172,38 +172,53 @@ impl HealthEngine {
             .take(max_sources_per_platform)
             .collect();
 
-        if let Some(first) = selected.first() {
-            on_attempt(&first.record.name);
-        }
-
-        // Race top candidate sources concurrently; first verified full stream wins immediately.
-        let mut race = FuturesUnordered::new();
+        // Race verified-healthy (Tier 0) sources first in waves of 4, then fall back to
+        // remaining candidates in waves of 4 (up to max_sources_per_platform total).
+        const WAVE_SIZE: usize = 4;
+        let now = crate::models::now_millis();
+        let mut tier0 = Vec::new();
+        let mut rest = Vec::new();
         for sb in selected {
-            race.push(probe_single_sandbox(
-                client.clone(),
-                sb,
-                track.clone(),
-                preferred_quality,
-                qualities.clone(),
-            ));
+            let h = self.get(&sb.record.id, track.source);
+            if h.cooldown_until <= now && h.last_ok_at.is_some() && h.score >= 55.0 {
+                tier0.push(sb);
+            } else {
+                rest.push(sb);
+            }
         }
+        for wave in tier0.chunks(WAVE_SIZE).chain(rest.chunks(WAVE_SIZE)) {
+            if let Some(first) = wave.first() {
+                on_attempt(&first.record.name);
+            }
 
-        while let Some(outcome) = race.next().await {
-            if let Some((mut resolved, latency)) = outcome.resolved {
-                self.record_success(&outcome.source_id, outcome.platform, latency);
-                attempts.extend(outcome.traces);
-                resolved.attempts = attempts.clone();
-                return Some(resolved);
+            let mut race = FuturesUnordered::new();
+            for sb in wave {
+                race.push(probe_single_sandbox(
+                    client.clone(),
+                    sb.clone(),
+                    track.clone(),
+                    preferred_quality,
+                    qualities.clone(),
+                ));
             }
-            if !outcome.traces.is_empty() {
-                attempts.extend(outcome.traces);
+
+            while let Some(outcome) = race.next().await {
+                if let Some((mut resolved, latency)) = outcome.resolved {
+                    self.record_success(&outcome.source_id, outcome.platform, latency);
+                    attempts.extend(outcome.traces);
+                    resolved.attempts = attempts.clone();
+                    return Some(resolved);
+                }
+                if !outcome.traces.is_empty() {
+                    attempts.extend(outcome.traces);
+                }
+                self.record_failure(&outcome.source_id, outcome.platform, &outcome.last_error);
+                tracing::debug!(
+                    source = %outcome.source_name,
+                    platform = outcome.platform.as_str(),
+                    "concurrent source candidate exhausted"
+                );
             }
-            self.record_failure(&outcome.source_id, outcome.platform, &outcome.last_error);
-            tracing::debug!(
-                source = %outcome.source_name,
-                platform = outcome.platform.as_str(),
-                "concurrent source candidate exhausted"
-            );
         }
 
         None
@@ -231,14 +246,14 @@ impl HealthEngine {
 
         let mut attempts = Vec::new();
 
-        // Phase 1: Race top 4 native-platform ranked sources concurrently
+        // Phase 1: Race up to 8 native-platform ranked sources in waves of 4
         if let Some(resolved) = self
             .try_resolve_track_on_platform(
                 client,
                 sandboxes,
                 track,
                 preferred_quality,
-                4,
+                8,
                 &mut attempts,
                 &mut on_attempt,
             )

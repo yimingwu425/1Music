@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "m4a", "wav", "ogg", "aac", "opus"];
-const MAX_SCAN_DEPTH: usize = 3;
+const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SCAN_FILES: usize = 2000;
 
 #[derive(Debug, Clone)]
@@ -45,8 +45,16 @@ impl LocalLibrary {
         })
     }
 
+    pub fn invalidate(&self) {
+        let mut guard = self.index.write_or_recover();
+        guard.entries.clear();
+        guard.ordered_ids.clear();
+    }
+
     pub fn scan(&self) -> Vec<Track> {
-        let dir = PathBuf::from(self.storage.get_settings().download_dir);
+        let dir = PathBuf::from(crate::storage::expand_tilde(
+            &self.storage.get_settings().download_dir,
+        ));
         let mut files = Vec::new();
         collect_audio_files(&dir, 0, &mut files);
         files.sort_by(|a, b| {
@@ -281,7 +289,8 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
     {
         "flac" => "audio/flac",
         "mp3" => "audio/mpeg",
-        "m4a" | "aac" => "audio/mp4",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
         "wav" => "audio/wav",
         "ogg" | "opus" => "audio/ogg",
         _ => "application/octet-stream",
@@ -290,6 +299,15 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
 
 /// Serve a local audio file with full HTTP byte-range support (for seeking in WKWebView/HTMLAudio).
 pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Response {
+    serve_local_audio_file_with_method(path, &axum::http::Method::GET, req_headers).await
+}
+
+/// Serve a local audio file for GET or HEAD without reading body bytes on HEAD.
+pub async fn serve_local_audio_file_with_method(
+    path: &Path,
+    method: &axum::http::Method,
+    req_headers: &HeaderMap,
+) -> Response {
     let Ok(mut file) = tokio::fs::File::open(path).await else {
         return (StatusCode::NOT_FOUND, "local audio file not found").into_response();
     };
@@ -298,6 +316,7 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
     };
     let total_len = meta.len();
     let content_type = content_type_for_path(path);
+    let is_head = *method == axum::http::Method::HEAD;
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -311,17 +330,20 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
             return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
         };
         let chunk_len = end - start + 1;
-        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
-                headers.insert(header::CONTENT_RANGE, hv);
-            }
-            return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
-        }
         if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
             headers.insert(header::CONTENT_RANGE, hv);
         }
         if let Ok(hv) = HeaderValue::from_str(&chunk_len.to_string()) {
             headers.insert(header::CONTENT_LENGTH, hv);
+        }
+        if is_head {
+            return (StatusCode::PARTIAL_CONTENT, headers, Body::empty()).into_response();
+        }
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                headers.insert(header::CONTENT_RANGE, hv);
+            }
+            return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
         }
         let limited = file.take(chunk_len);
         let stream = futures_util::stream::unfold(limited, |mut f| async move {
@@ -343,6 +365,13 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
             .into_response();
     }
 
+    if let Ok(hv) = HeaderValue::from_str(&total_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, hv);
+    }
+    if is_head {
+        return (StatusCode::OK, headers, Body::empty()).into_response();
+    }
+
     let stream = futures_util::stream::unfold(file, |mut f| async move {
         let mut buf = vec![0u8; 64 * 1024];
         match f.read(&mut buf).await {
@@ -354,9 +383,6 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
             Err(e) => Some((Err(e), f)),
         }
     });
-    if let Ok(hv) = HeaderValue::from_str(&total_len.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, hv);
-    }
     (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
 }
 

@@ -69,9 +69,11 @@ export function Sidebar({
 
   return (
     <aside className="sidebar" aria-label="Primary navigation">
-      <div className="brand-row">
-        <img src="/icon.svg" alt="1Music" className="brand-mark" />
-        <span className="brand-name">1Music</span>
+      <div className="brand-row" data-tauri-drag-region>
+        <img src="/icon.svg" alt="1Music" className="brand-mark" data-tauri-drag-region />
+        <span className="brand-name" data-tauri-drag-region>
+          1Music
+        </span>
       </div>
 
       <div className="sidebar-mode-slot">

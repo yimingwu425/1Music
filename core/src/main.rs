@@ -160,6 +160,7 @@ fn main() {
     let cfg = parse_args();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("build tokio runtime");
     if let Err(err) = rt.block_on(run_server(cfg)) {

@@ -2,7 +2,7 @@ use crate::models::{
     format_play_time, format_size, CollectionDetail, CollectionSummary, DiscoverFeed, Platform,
     Quality, QualityInfo, Track,
 };
-use crate::platforms::wy::eapi_encrypt;
+use crate::platforms::wy::{eapi_encrypt, parse_eapi_json};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -39,6 +39,7 @@ pub async fn fetch_wy_hot_playlists(client: &Client) -> Vec<CollectionSummary> {
             "limit": 16,
             "offset": 0,
             "total": true,
+            "e_r": false,
         });
         let params = eapi_encrypt("/api/playlist/list", &payload)?;
         let resp = client
@@ -52,7 +53,8 @@ pub async fn fetch_wy_hot_playlists(client: &Client) -> Vec<CollectionSummary> {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        let val = parse_eapi_json(&bytes)?;
         let list = val
             .get("playlists")
             .and_then(|v| v.as_array())
@@ -195,6 +197,7 @@ pub async fn fetch_wy_playlist_detail(
         "id": id_num,
         "n": 100,
         "s": 0,
+        "e_r": false,
     });
     let params = eapi_encrypt("/api/v6/playlist/detail", &payload)?;
     let resp = client
@@ -213,7 +216,8 @@ pub async fn fetch_wy_playlist_detail(
         return Err(format!("playlist detail HTTP {}", resp.status().as_u16()));
     }
 
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let val = parse_eapi_json(&bytes)?;
     let pl = val
         .get("playlist")
         .ok_or_else(|| "playlist not found".to_string())?;

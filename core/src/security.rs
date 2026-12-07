@@ -141,6 +141,7 @@ pub fn build_cors_layer(extra_allowed: Arc<Vec<String>>) -> CorsLayer {
         }))
         .allow_methods([
             Method::GET,
+            Method::HEAD,
             Method::POST,
             Method::PUT,
             Method::DELETE,
@@ -150,23 +151,33 @@ pub fn build_cors_layer(extra_allowed: Arc<Vec<String>>) -> CorsLayer {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             header::CACHE_CONTROL,
+            header::RANGE,
             x_api_token,
             last_event_id,
+        ])
+        .expose_headers([
+            header::CONTENT_RANGE,
+            header::CONTENT_LENGTH,
+            header::ACCEPT_RANGES,
+            header::CONTENT_TYPE,
         ])
 }
 
 /// Attach CSP and standard hardening headers to HTTP responses from the main server.
 pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_stream = req.uri().path().starts_with("/api/stream/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CONTENT_SECURITY_POLICY),
     );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
+    if !is_stream {
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    }
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::REFERRER_POLICY,

@@ -148,24 +148,35 @@ impl HealthEngine {
         quality: Quality,
     ) -> Vec<Arc<ScriptSandbox>> {
         let now = now_millis();
-        let mut eligible: Vec<(bool, f32, u32, Arc<ScriptSandbox>)> = sandboxes
+        let mut eligible: Vec<(u8, bool, f32, u32, Arc<ScriptSandbox>)> = sandboxes
             .iter()
             .filter(|sb| sb.supports(platform, quality))
             .map(|sb| {
                 let h = self.get(&sb.record.id, platform);
                 let in_cooldown = h.cooldown_until > now;
-                (in_cooldown, h.score, h.avg_latency_ms, sb.clone())
+                let tier: u8 = if !in_cooldown && h.last_ok_at.is_some() && h.score >= 55.0 {
+                    // Tier 0: Verified healthy
+                    0
+                } else if !in_cooldown && h.last_ok_at.is_none() && h.last_fail_at.is_none() {
+                    // Tier 1: Never probed
+                    1
+                } else {
+                    // Tier 2: Failed or in cooldown
+                    2
+                };
+                (tier, in_cooldown, h.score, h.avg_latency_ms, sb.clone())
             })
             .collect();
 
-        // Active (not in cooldown) first, then highest score, then lowest latency
+        // Strictly rank by tier (0 < 1 < 2), then non-cooldown, highest score, lowest latency
         eligible.sort_by(|a, b| {
             a.0.cmp(&b.0)
-                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.3.cmp(&b.3))
         });
 
-        eligible.into_iter().map(|(_, _, _, sb)| sb).collect()
+        eligible.into_iter().map(|(_, _, _, _, sb)| sb).collect()
     }
 
     pub fn count_healthy_summary(
@@ -196,7 +207,7 @@ impl HealthEngine {
 mod tests {
     use super::*;
     use crate::models::{FailureCode, QualityInfo, SourceScriptRecord, Track};
-    use axum::{http::StatusCode, response::IntoResponse, routing::get, Router};
+    use axum::{body::Body, http::StatusCode, response::IntoResponse, routing::get, Router};
     use reqwest::Client;
 
     async fn spawn_mock_audio_server() -> String {
@@ -229,6 +240,68 @@ mod tests {
                             ("content-range", "bytes 0-4095/120000"),
                         ],
                         bytes,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/preview30s.mp3",
+                get(|| async {
+                    let mut bytes = b"ID3\x03\x00".to_vec();
+                    bytes.extend_from_slice(&vec![0u8; 4091]);
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            ("content-type", "audio/mpeg"),
+                            ("content-range", "bytes 0-4095/480000"),
+                        ],
+                        bytes,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/mislabeled.mp3",
+                get(|| async {
+                    let mut bytes = b"ID3\x03\x00".to_vec();
+                    bytes.extend_from_slice(&vec![0u8; 4091]);
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            ("content-type", "application/x-www-form-urlencoded"),
+                            ("content-range", "bytes 0-4095/3600000"),
+                        ],
+                        bytes,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/huge200.flac",
+                get(|| async {
+                    // Simulate a CDN that ignores Range and returns 200 OK for a 40 MB FLAC
+                    // where bytes past the first 4KB would stall for 30s if eagerly downloaded.
+                    let stream = futures_util::stream::unfold(0u8, |state| async move {
+                        match state {
+                            0 => {
+                                let mut chunk = b"fLaC".to_vec();
+                                chunk.extend_from_slice(&vec![0u8; 4092]);
+                                Some((Ok::<Vec<u8>, std::io::Error>(chunk), 1))
+                            }
+                            1 => {
+                                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                Some((Ok::<Vec<u8>, std::io::Error>(vec![0u8; 4096]), 2))
+                            }
+                            _ => None,
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [
+                            ("content-type", "application/octet-stream"),
+                            ("content-length", "41943040"),
+                        ],
+                        Body::from_stream(stream),
                     )
                         .into_response()
                 }),
@@ -270,6 +343,94 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(html.kind, FailureCode::AllSourcesFailed);
+    }
+
+    #[tokio::test]
+    async fn bounded_4kb_200_ok_probe_sniffs_mime_and_rejects_30s_preview() {
+        let base = spawn_mock_audio_server().await;
+        let client = Client::new();
+
+        // Must complete rapidly without downloading the 40 MB body and must sniff audio/flac
+        let started = std::time::Instant::now();
+        let huge = verify_audio_url(&client, &format!("{base}/huge200.flac"), 240.0)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "200 OK probe took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(huge.content_type.as_deref(), Some("audio/flac"));
+        assert_eq!(huge.total_bytes, Some(41_943_040));
+
+        // Mislabeled application/x-www-form-urlencoded with ID3 bytes -> sniffed audio/mpeg
+        let mislabeled = verify_audio_url(&client, &format!("{base}/mislabeled.mp3"), 240.0)
+            .await
+            .unwrap();
+        assert_eq!(mislabeled.content_type.as_deref(), Some("audio/mpeg"));
+
+        // 480 KB (~30s @ 128kbps) preview rejected for >= 90s tracks
+        let preview30 = verify_audio_url(&client, &format!("{base}/preview30s.mp3"), 240.0)
+            .await
+            .unwrap_err();
+        assert_eq!(preview30.kind, FailureCode::PreviewOnlyRejected);
+    }
+
+    #[tokio::test]
+    async fn rank_candidates_orders_verified_healthy_before_unprobed_before_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            Storage::open(&dir.path().join("db.sqlite"), dir.path().to_path_buf()).unwrap(),
+        );
+        let engine = HealthEngine::new(storage);
+        let client = Client::new();
+
+        let mk_sb = |id: &str| {
+            let script = r#"
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, () => Promise.resolve("https://example.test/a.mp3"));
+send(EVENT_NAMES.inited, { status: true, sources: { kw: { actions: ['musicUrl'], qualitys: ['128k'] } } });
+"#
+            .to_string();
+            let rec = SourceScriptRecord {
+                id: id.into(),
+                name: id.into(),
+                version: "1.0".into(),
+                author: "test".into(),
+                description: String::new(),
+                sync_repo: "test".into(),
+                sync_path: format!("{id}.js"),
+                content_hash: id.into(),
+                script,
+                updated_at: now_millis(),
+                declared_platforms: vec![Platform::Kw],
+                init_error: None,
+                enabled: true,
+                origin: "synced".into(),
+            };
+            let c = client.clone();
+            async move { ScriptSandbox::load(rec, c).await.unwrap() }
+        };
+
+        let sb_failed = mk_sb("s_failed").await;
+        let sb_unprobed = mk_sb("s_unprobed").await;
+        let sb_healthy_slow = mk_sb("s_healthy_slow").await;
+        let sb_healthy_fast = mk_sb("s_healthy_fast").await;
+
+        engine.record_failure("s_failed", Platform::Kw, "timeout");
+        engine.record_success("s_healthy_slow", Platform::Kw, 600);
+        engine.record_success("s_healthy_fast", Platform::Kw, 120);
+
+        let ranked = engine.rank_candidates(
+            &[sb_failed, sb_unprobed, sb_healthy_slow, sb_healthy_fast],
+            Platform::Kw,
+            Quality::Mp3128k,
+        );
+        let ids: Vec<&str> = ranked.iter().map(|s| s.record.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["s_healthy_fast", "s_healthy_slow", "s_unprobed", "s_failed"]
+        );
     }
 
     #[tokio::test]

@@ -8,8 +8,13 @@ web/node_modules
 web/dist
 web/.vite
 
-# Desktop packaged runtime staging
+# Desktop packaged runtime staging & generated schemas
 desktop/runtime
+desktop/gen
+
+# Python caches
+__pycache__/
+*.pyc
 
 # OS / Editor
 .DS_Store

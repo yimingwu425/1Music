@@ -18,8 +18,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{broadcast, Mutex, Semaphore};
 
-const TARGET_HEALTHY_PER_PLATFORM: usize = 2;
-
 pub struct SourceManager {
     client: Client,
     storage: Arc<Storage>,
@@ -143,11 +141,30 @@ impl SourceManager {
     }
 
     pub async fn load_cached_sandboxes(&self) {
-        let records: Vec<_> = self
+        let mut enabled_records: Vec<_> = self
             .storage
             .list_source_scripts()
             .into_iter()
             .filter(|r| r.enabled)
+            .collect();
+        // Keep explicitly imported scripts ahead of synced copies during deduplication.
+        enabled_records.sort_by_key(|r| r.origin != "imported");
+
+        let mut seen_hashes = std::collections::HashSet::new();
+        let mut seen_normalized = std::collections::HashSet::new();
+        let records: Vec<_> = enabled_records
+            .into_iter()
+            .filter(|r| {
+                let raw_key = if r.content_hash.trim().is_empty() {
+                    r.id.clone()
+                } else {
+                    r.content_hash.clone()
+                };
+                let norm_key = crate::sources::sync::normalized_script_hash(&r.script);
+                let raw_new = seen_hashes.insert(raw_key);
+                let norm_new = seen_normalized.insert(norm_key);
+                raw_new && norm_new
+            })
             .collect();
         let total_records = records.len();
         let sem = Arc::new(Semaphore::new(6));
@@ -315,65 +332,100 @@ impl SourceManager {
         if sandboxes.is_empty() {
             return;
         }
-        let sem = Arc::new(Semaphore::new(2));
-        let mut handles = Vec::new();
+        let now = now_millis();
 
+        // Collect all (platform, sandbox, quality) probe pairs first so we probe ALL loaded
+        // sandboxes instead of truncating at 6 and leaving dead scripts unprobed.
+        type ProbeTarget = (Arc<ScriptSandbox>, Quality);
+        let mut platform_targets: Vec<(Platform, Vec<ProbeTarget>)> = Vec::new();
         for platform in Platform::ALL {
-            if !force {
-                let already_healthy = sandboxes
-                    .iter()
-                    .filter(|sb| self.health.is_freshly_healthy(&sb.record.id, platform))
-                    .count();
-                if already_healthy >= TARGET_HEALTHY_PER_PLATFORM {
-                    tracing::debug!(
-                        platform = platform.as_str(),
-                        already_healthy,
-                        "skipping warmup probe; platform already has healthy sources"
-                    );
-                    continue;
+            let mut candidates: Vec<ProbeTarget> = Vec::new();
+            let mut seen_ids = std::collections::HashSet::new();
+            for &q in [
+                Quality::Mp3128k,
+                Quality::Mp3320k,
+                Quality::Flac,
+                Quality::Flac24Bit,
+            ]
+            .iter()
+            {
+                for sb in self.health.rank_candidates(&sandboxes, platform, q) {
+                    if !seen_ids.insert(sb.record.id.clone()) {
+                        continue;
+                    }
+                    if !force {
+                        let h = self.health.get(&sb.record.id, platform);
+                        let in_cooldown = h.cooldown_until > now;
+                        if self.health.is_freshly_healthy(&sb.record.id, platform) || in_cooldown {
+                            continue;
+                        }
+                    }
+                    candidates.push((sb, q));
                 }
             }
-
-            let candidates = self
-                .health
-                .rank_candidates(&sandboxes, platform, Quality::Mp3128k);
-            if candidates.is_empty() {
-                continue;
+            if !candidates.is_empty() {
+                platform_targets.push((platform, candidates));
             }
+        }
 
+        if platform_targets.is_empty() {
+            return;
+        }
+
+        // Fetch one widely available non-exclusive probe track per platform in parallel.
+        let probe_track_futs = platform_targets.iter().map(|(platform, _)| {
             let client = self.client.clone();
-            let health = self.health.clone();
-            let sem_clone = sem.clone();
-
-            handles.push(tokio::spawn(async move {
-                let _permit = sem_clone.acquire_owned().await.ok()?;
-                let tracks = platforms::search_platform(&client, platform, "周杰伦", 1, 3).await;
-                let Some(probe_track) = tracks.into_iter().next() else {
+            let platform = *platform;
+            async move {
+                let mut tracks =
+                    platforms::search_platform(&client, platform, "海阔天空", 1, 3).await;
+                if tracks.is_empty() {
+                    tracks = platforms::search_platform(&client, platform, "起风了", 1, 3).await;
+                }
+                (platform, tracks.into_iter().next())
+            }
+        });
+        let probe_tracks: HashMap<Platform, Track> = join_all(probe_track_futs)
+            .await
+            .into_iter()
+            .filter_map(|(p, t)| {
+                if t.is_none() {
                     tracing::warn!(
-                        platform = platform.as_str(),
+                        platform = p.as_str(),
                         "warmup probe skipped: search returned no sample track"
                     );
-                    return Some(());
-                };
+                }
+                t.map(|track| (p, track))
+            })
+            .collect();
 
-                let mut healthy_found = 0usize;
-                for sb in candidates.into_iter().take(6) {
-                    if healthy_found >= TARGET_HEALTHY_PER_PLATFORM {
-                        break;
-                    }
+        let sem = Arc::new(Semaphore::new(4));
+        let mut handles = Vec::new();
+
+        for (platform, candidates) in platform_targets {
+            let Some(probe_track) = probe_tracks.get(&platform).cloned() else {
+                continue;
+            };
+            for (sb, probe_quality) in candidates {
+                let client = self.client.clone();
+                let health = self.health.clone();
+                let sem_clone = sem.clone();
+                let track = probe_track.clone();
+
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem_clone.acquire_owned().await.ok()?;
                     let started = std::time::Instant::now();
-                    match sb.resolve_music_url(&probe_track, Quality::Mp3128k).await {
+                    match sb.resolve_music_url(&track, probe_quality).await {
                         Ok(url) => {
-                            match health::verify_audio_url(&client, &url, probe_track.duration_secs)
-                                .await
+                            match health::verify_audio_url(&client, &url, track.duration_secs).await
                             {
                                 Ok(_) => {
                                     let latency = started.elapsed().as_millis() as u32;
                                     health.record_success(&sb.record.id, platform, latency);
-                                    healthy_found += 1;
                                     tracing::info!(
                                         platform = platform.as_str(),
                                         source = %sb.record.name,
+                                        quality = probe_quality.as_str(),
                                         latency_ms = latency,
                                         "warmup probe succeeded"
                                     );
@@ -382,6 +434,7 @@ impl SourceManager {
                                     tracing::debug!(
                                         platform = platform.as_str(),
                                         source = %sb.record.name,
+                                        quality = probe_quality.as_str(),
                                         detail = %verr.detail,
                                         "warmup probe verification failed"
                                     );
@@ -393,15 +446,16 @@ impl SourceManager {
                             tracing::debug!(
                                 platform = platform.as_str(),
                                 source = %sb.record.name,
+                                quality = probe_quality.as_str(),
                                 error = %err,
                                 "warmup probe resolve failed"
                             );
                             health.record_failure(&sb.record.id, platform, &err);
                         }
                     }
-                }
-                Some(())
-            }));
+                    Some(())
+                }));
+            }
         }
 
         let _ = join_all(handles).await;
@@ -429,5 +483,82 @@ impl SourceManager {
             .await;
         self.refresh_counts(None, None, None);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::SourceScriptRecord;
+
+    #[tokio::test]
+    async fn load_cached_sandboxes_deduplicates_by_content_hash_and_normalized_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            Storage::open(&dir.path().join("db.sqlite"), dir.path().to_path_buf()).unwrap(),
+        );
+        let (tx, _rx) = broadcast::channel(8);
+        let mgr = SourceManager::new(Client::new(), storage.clone(), tx);
+
+        let script_lf = "const { EVENT_NAMES, on, send } = globalThis.lx;\non(EVENT_NAMES.request, () => Promise.resolve('https://cdn.example.test/a.mp3'));\nsend(EVENT_NAMES.inited, { status: true, sources: { kw: { actions: ['musicUrl'], qualitys: ['128k'] } } });\n";
+        let script_crlf = script_lf.replace('\n', "\r\n");
+
+        let rec1 = SourceScriptRecord {
+            id: "pdone_dup1".into(),
+            name: "Huibq_lxmusic源".into(),
+            version: "1.0".into(),
+            author: "a".into(),
+            description: String::new(),
+            sync_repo: "pdone/lx-music-source".into(),
+            sync_path: "huibq/latest.js".into(),
+            content_hash: "hash_lf".into(),
+            script: script_lf.into(),
+            updated_at: now_millis(),
+            declared_platforms: vec![Platform::Kw],
+            init_error: None,
+            enabled: true,
+            origin: "synced".into(),
+        };
+        let rec2 = SourceScriptRecord {
+            id: "wzh_dup2".into(),
+            name: "Huibq_lxmusic源".into(),
+            version: "1.0".into(),
+            author: "a".into(),
+            description: String::new(),
+            sync_repo: "wzh15802/lxmusic".into(),
+            sync_path: "Huibq.js".into(),
+            content_hash: "hash_crlf".into(),
+            script: script_crlf,
+            updated_at: now_millis(),
+            declared_platforms: vec![Platform::Kw],
+            init_error: None,
+            enabled: true,
+            origin: "synced".into(),
+        };
+        let rec3 = SourceScriptRecord {
+            id: "custom_dup3".into(),
+            name: "Imported Copy".into(),
+            version: "1.0".into(),
+            author: "a".into(),
+            description: String::new(),
+            sync_repo: "local-import".into(),
+            sync_path: "custom/copy.js".into(),
+            content_hash: "hash_lf".into(),
+            script: script_lf.into(),
+            updated_at: now_millis(),
+            declared_platforms: vec![Platform::Kw],
+            init_error: None,
+            enabled: true,
+            origin: "imported".into(),
+        };
+
+        storage.upsert_source_script(&rec1).unwrap();
+        storage.upsert_source_script(&rec2).unwrap();
+        storage.upsert_source_script(&rec3).unwrap();
+
+        mgr.load_cached_sandboxes().await;
+        let loaded = mgr.sandboxes.read_or_recover().clone();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].record.id, "custom_dup3");
     }
 }

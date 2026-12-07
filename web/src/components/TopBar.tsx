@@ -48,7 +48,7 @@ export function TopBar({
       : 'status-dot warn';
 
   return (
-    <header className="topbar">
+    <header className="topbar" data-tauri-drag-region>
       <div className="topbar-right">
         {mode === 'streaming' ? (
           <button

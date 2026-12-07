@@ -7,6 +7,10 @@ interface ScrubBarProps {
   variant?: 'bar' | 'detail' | 'volume' | 'detail-volume';
   ariaLabel: string;
   onChange: (nextValue: number) => void;
+  onPreview?: (previewValue: number | null) => void;
+  onDragChange?: (dragging: boolean) => void;
+  /** When true (default for volume sliders), emits live `onChange` while dragging. */
+  commitOnDrag?: boolean;
 }
 
 export function ScrubBar({
@@ -16,12 +20,21 @@ export function ScrubBar({
   variant = 'bar',
   ariaLabel,
   onChange,
+  onPreview,
+  onDragChange,
+  commitOnDrag,
 }: ScrubBarProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const draggingRef = useRef(false);
   const [dragging, setDragging] = useState(false);
+  const [dragValue, setDragValue] = useState<number | null>(null);
+
+  const isVolumeVariant = variant === 'volume' || variant === 'detail-volume';
+  const liveCommit = commitOnDrag ?? isVolumeVariant;
 
   const safeMax = max > 0 ? max : 1;
-  const pct = Math.max(0, Math.min(100, (value / safeMax) * 100));
+  const displayValue = dragging && dragValue !== null ? dragValue : value;
+  const pct = Math.max(0, Math.min(100, (displayValue / safeMax) * 100));
 
   const valueFromClientX = useCallback(
     (clientX: number) => {
@@ -37,22 +50,42 @@ export function ScrubBar({
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (disabled) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    draggingRef.current = true;
     setDragging(true);
-    onChange(valueFromClientX(e.clientX));
+    onDragChange?.(true);
+    const next = valueFromClientX(e.clientX);
+    setDragValue(next);
+    onPreview?.(next);
+    if (liveCommit) {
+      onChange(next);
+    }
   };
 
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (!dragging || disabled) return;
-    onChange(valueFromClientX(e.clientX));
+    if (!draggingRef.current || disabled) return;
+    const next = valueFromClientX(e.clientX);
+    setDragValue(next);
+    onPreview?.(next);
+    if (liveCommit) {
+      onChange(next);
+    }
   };
 
-  const onPointerUp = (e: PointerEvent<HTMLDivElement>) => {
-    if (!dragging) return;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+  const finishDrag = (e: PointerEvent<HTMLDivElement>, commit: boolean) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    const finalValue = commit ? valueFromClientX(e.clientX) : null;
     setDragging(false);
+    setDragValue(null);
+    onPreview?.(null);
+    onDragChange?.(false);
+    if (commit && finalValue !== null) {
+      onChange(finalValue);
+    }
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -75,13 +108,13 @@ export function ScrubBar({
       aria-label={ariaLabel}
       aria-valuemin={0}
       aria-valuemax={safeMax}
-      aria-valuenow={Math.round(value * 100) / 100}
+      aria-valuenow={Math.round(displayValue * 100) / 100}
       aria-disabled={disabled}
       className={`scrub scrub-${variant}${dragging ? ' dragging' : ''}${disabled ? ' disabled' : ''}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={onPointerUp}
+      onPointerUp={(e) => finishDrag(e, true)}
+      onPointerCancel={(e) => finishDrag(e, false)}
       onKeyDown={onKeyDown}
     >
       <div className="scrub-track">

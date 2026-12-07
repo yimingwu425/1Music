@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { HardDrive, Heart, Music, Play, RefreshCw } from 'lucide-react';
+import { HardDrive, Heart, Loader2, Music, Play, RefreshCw } from 'lucide-react';
 import { bestQuality, formatTime, qualityLabel, type Track } from '../api/client';
 import type { TranslationKey } from '../i18n';
 import { LiquidGlassSurface } from '../components/LiquidGlass';
@@ -76,8 +76,24 @@ export function LocalLibraryView({
         </div>
       </div>
 
-      {visible.length === 0 ? (
-        <LiquidGlassSurface enabled={liquidGlassEnabled} variant="card" className="empty-stage">
+      {scanning && tracks.length === 0 ? (
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+          data-testid="local-scanning-state"
+        >
+          <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
+          <p>{t('local.scanning')}</p>
+        </LiquidGlassSurface>
+      ) : visible.length === 0 ? (
+        <LiquidGlassSurface
+          enabled={liquidGlassEnabled}
+          variant="card"
+          interactive={false}
+          className="empty-stage"
+        >
           <HardDrive size={36} strokeWidth={1.4} />
           <p className="empty-stage-title">
             {tracks.length === 0 ? t('local.emptyTitle') : t('search.empty')}

@@ -3,6 +3,7 @@ import {
   canDownloadTrack,
   type AppMode,
   type PlaybackFailure,
+  type StreamingAccountStatus,
   type StreamingPlatform,
   type Track,
 } from '../api/client';
@@ -13,6 +14,8 @@ interface PlaybackErrorBannerProps {
   track: Track | null;
   language: Language;
   mode?: AppMode;
+  streamingAccounts?: StreamingAccountStatus[];
+  isPlatformLoggedIn?: boolean;
   onRetry: () => void;
   onResync: () => void;
   onDownload: (track: Track) => void;
@@ -30,6 +33,8 @@ export function PlaybackErrorBanner({
   track,
   language,
   mode = 'local',
+  streamingAccounts,
+  isPlatformLoggedIn,
   onRetry,
   onResync,
   onDownload,
@@ -40,6 +45,14 @@ export function PlaybackErrorBanner({
   const streamingPlatform = asStreamingPlatform(track?.source);
   const isOfficialFailure =
     streamingPlatform !== null && (mode === 'streaming' || streamingPlatform === 'ytm');
+  const alreadyLoggedIn =
+    isPlatformLoggedIn ??
+    Boolean(
+      streamingPlatform &&
+        streamingAccounts?.some((acc) => acc.platform === streamingPlatform && acc.loggedIn),
+    );
+  const showLoginCta =
+    isOfficialFailure && streamingPlatform !== null && !alreadyLoggedIn && Boolean(onOpenLogin);
   const allowDownload = track !== null && canDownloadTrack(track, mode);
 
   return (
@@ -78,7 +91,7 @@ export function PlaybackErrorBanner({
           {t('player.retry')}
         </button>
 
-        {isOfficialFailure && streamingPlatform && onOpenLogin ? (
+        {showLoginCta && streamingPlatform && onOpenLogin ? (
           <button
             type="button"
             className="btn-primary"
@@ -91,12 +104,12 @@ export function PlaybackErrorBanner({
               platform: t(`streaming.platform.${streamingPlatform}` as TranslationKey),
             })}
           </button>
-        ) : (
+        ) : !isOfficialFailure ? (
           <button type="button" className="btn-secondary" onClick={onResync}>
             <RefreshCw size={13} strokeWidth={1.8} />
             {t('player.resync')}
           </button>
-        )}
+        ) : null}
 
         {allowDownload && track && (
           <button type="button" className="btn-ghost" onClick={() => onDownload(track)}>

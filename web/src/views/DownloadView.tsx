@@ -15,20 +15,30 @@ import {
   qualityLabel,
   type DownloadStatus,
   type DownloadTask,
+  type Track,
 } from '../api/client';
 import type { TranslationKey } from '../i18n';
 
-type DownloadFilter = 'all' | 'active' | 'completed';
+type DownloadFilter = 'all' | 'active' | 'completed' | 'failed';
 
 const ACTIVE_STATUSES = new Set<DownloadStatus>(['waiting', 'running', 'tagging', 'paused']);
+const IN_PROGRESS_KPI_STATUSES = new Set<DownloadStatus>(['waiting', 'running', 'tagging']);
 
 export interface DownloadViewProps {
   downloads: DownloadTask[];
+  onPlay: (track: Track, queue: Track[]) => void;
+  onNotifyError: (msg: string) => void;
   onGoSearch: () => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
-export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
+export function DownloadView({
+  downloads,
+  onPlay,
+  onNotifyError,
+  onGoSearch,
+  t,
+}: DownloadViewProps) {
   const [filter, setFilter] = useState<DownloadFilter>('all');
 
   const counts = useMemo(() => {
@@ -40,12 +50,17 @@ export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
         completed++;
       } else if (task.status === 'error') {
         failed++;
-      } else {
+      } else if (IN_PROGRESS_KPI_STATUSES.has(task.status)) {
         active++;
       }
     }
     return { active, completed, failed };
   }, [downloads]);
+
+  const completedTracks = useMemo(
+    () => downloads.filter((d) => d.status === 'completed').map((d) => d.track),
+    [downloads],
+  );
 
   const filtered = useMemo(() => {
     if (filter === 'active') {
@@ -54,13 +69,22 @@ export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
     if (filter === 'completed') {
       return downloads.filter((d) => d.status === 'completed');
     }
+    if (filter === 'failed') {
+      return downloads.filter((d) => d.status === 'error');
+    }
     return downloads;
   }, [downloads, filter]);
+
+  const runAction = (promise: Promise<unknown>) => {
+    void promise.catch((err) => {
+      onNotifyError(err instanceof Error ? err.message : String(err));
+    });
+  };
 
   const handleClearCompleted = () => {
     const ids = downloads.filter((d) => d.status === 'completed').map((d) => d.id);
     if (ids.length === 0) return;
-    void api.removeDownloads(ids).catch(() => {});
+    runAction(api.removeDownloads(ids));
   };
 
   const renderProgressMeta = (task: DownloadTask) => {
@@ -137,6 +161,17 @@ export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
           >
             {t('downloads.filterCompleted')}
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filter === 'failed'}
+            className={`filter-pill${filter === 'failed' ? ' active' : ''}`}
+            onClick={() => setFilter('failed')}
+            data-testid="downloads-filter-failed"
+          >
+            {t('downloads.filterFailed')}
+            {counts.failed > 0 ? ` (${counts.failed})` : ''}
+          </button>
         </div>
 
         {counts.completed > 0 && (
@@ -181,6 +216,11 @@ export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
                 key={task.id}
                 role="listitem"
                 className="download-row"
+                onDoubleClick={() => {
+                  if (task.status === 'completed') {
+                    onPlay(task.track, completedTracks);
+                  }
+                }}
                 data-testid="download-row"
               >
                 <div className="track-cover">
@@ -243,7 +283,7 @@ export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
                     <button
                       type="button"
                       className="icon-btn"
-                      onClick={() => void api.pauseDownload(task.id).catch(() => {})}
+                      onClick={() => runAction(api.pauseDownload(task.id))}
                       title={t('downloads.action.pause')}
                       aria-label={t('downloads.action.pause')}
                       data-testid="download-pause-btn"
@@ -256,7 +296,7 @@ export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
                     <button
                       type="button"
                       className="icon-btn"
-                      onClick={() => void api.resumeDownload(task.id).catch(() => {})}
+                      onClick={() => runAction(api.resumeDownload(task.id))}
                       title={t('downloads.action.resume')}
                       aria-label={t('downloads.action.resume')}
                       data-testid="download-resume-btn"
@@ -269,7 +309,7 @@ export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
                     <button
                       type="button"
                       className="icon-btn"
-                      onClick={() => void api.resumeDownload(task.id).catch(() => {})}
+                      onClick={() => runAction(api.resumeDownload(task.id))}
                       title={t('downloads.action.retry')}
                       aria-label={t('downloads.action.retry')}
                       data-testid="download-retry-btn"
@@ -279,22 +319,34 @@ export function DownloadView({ downloads, onGoSearch, t }: DownloadViewProps) {
                   )}
 
                   {task.status === 'completed' && (
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => void api.revealDownload(task.id).catch(() => {})}
-                      title={t('downloads.action.reveal')}
-                      aria-label={t('downloads.action.reveal')}
-                      data-testid="download-reveal-btn"
-                    >
-                      <FolderOpen size={15} strokeWidth={1.75} />
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => onPlay(task.track, completedTracks)}
+                        title={t('downloads.action.play')}
+                        aria-label={t('downloads.action.play')}
+                        data-testid="download-play-btn"
+                      >
+                        <Play size={15} strokeWidth={1.9} fill="currentColor" />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => runAction(api.revealDownload(task.id))}
+                        title={t('downloads.action.reveal')}
+                        aria-label={t('downloads.action.reveal')}
+                        data-testid="download-reveal-btn"
+                      >
+                        <FolderOpen size={15} strokeWidth={1.75} />
+                      </button>
+                    </>
                   )}
 
                   <button
                     type="button"
                     className="icon-btn"
-                    onClick={() => void api.removeDownloads([task.id]).catch(() => {})}
+                    onClick={() => runAction(api.removeDownloads([task.id]))}
                     title={t('downloads.action.remove')}
                     aria-label={t('downloads.action.remove')}
                     data-testid="download-remove-btn"

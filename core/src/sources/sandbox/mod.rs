@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 const SANDBOX_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
-const SANDBOX_STACK_LIMIT: usize = 2 * 1024 * 1024;
+const SANDBOX_STACK_LIMIT: usize = 512 * 1024;
 const INIT_TIMEOUT_SECS: u64 = 5;
 const INIT_POLL_MS: u64 = 2_500;
 const REQUEST_TIMEOUT_SECS: u64 = 6;
@@ -457,5 +457,58 @@ send(EVENT_NAMES.inited, {
             .await
             .unwrap_err();
         assert!(err.contains("VIP required"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn supports_window_shim_and_obfuscated_eval_function_while_hiding_native_bridges() {
+        let script = r#"
+const { EVENT_NAMES, on, send } = globalThis.lx;
+if (typeof window === 'undefined' || window !== globalThis) {
+  throw new Error('window shim missing');
+}
+window.__customFlag = 'ok';
+const buildUrl = new Function('id', 'return eval("\'https://cdn.example.test/obf/\' + id + \'.mp3\'")');
+if (typeof globalThis.__lx_http_native !== 'undefined') {
+  throw new Error('native bridge leaked');
+}
+if (!Object.isFrozen(globalThis.lx)) {
+  throw new Error('lx object not frozen');
+}
+on(EVENT_NAMES.request, async ({ info }) => {
+  if (window.__customFlag !== 'ok') throw new Error('window property lost');
+  return buildUrl(info.musicInfo.songmid);
+});
+send(EVENT_NAMES.inited, {
+  status: true,
+  sources: { kw: { actions: ['musicUrl'], qualitys: ['320k'] } }
+});
+"#;
+        let sb = ScriptSandbox::load(make_record(script), Client::new())
+            .await
+            .unwrap();
+        let url = sb
+            .resolve_music_url(&make_kw_track(), Quality::Mp3320k)
+            .await
+            .unwrap();
+        assert_eq!(url, "https://cdn.example.test/obf/999.mp3");
+    }
+
+    #[tokio::test]
+    async fn deep_js_recursion_returns_error_instead_of_stack_overflow_abort() {
+        let script = r#"
+const { EVENT_NAMES, on, send } = globalThis.lx;
+function boom(n) { return boom(n + 1) + 1; }
+boom(0);
+on(EVENT_NAMES.request, async () => 'https://cdn.example.test/a.mp3');
+send(EVENT_NAMES.inited, { status: true, sources: { kw: { actions: ['musicUrl'], qualitys: ['128k'] } } });
+"#;
+        let err = ScriptSandbox::load(make_record(script), Client::new())
+            .await
+            .err()
+            .expect("deep recursion must return a catchable QuickJS error");
+        assert!(
+            err.to_ascii_lowercase().contains("stack"),
+            "expected stack overflow error, got: {err}"
+        );
     }
 }

@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 
 const QR_SESSION_TTL_MS: i64 = 5 * 60 * 1000;
 const GOOGLE_SESSION_TTL_MS: i64 = 10 * 60 * 1000;
+const GOOGLE_TERMINAL_KEEP_MS: i64 = 15 * 1000;
 const MAX_QR_SESSIONS: usize = 20;
 
 #[derive(Debug, Clone)]
@@ -66,11 +67,13 @@ struct ActiveGoogleSession {
     message: String,
     account: Option<StreamingAccountStatus>,
     expires_at: i64,
+    terminal_read: bool,
 }
 
 pub struct StreamingManager {
     client: Client,
     loopback_client: Client,
+    loopback_long_client: Client,
     storage: Arc<Storage>,
     events: broadcast::Sender<ServerEvent>,
     qr_sessions: Mutex<HashMap<String, ActiveQrSession>>,
@@ -114,9 +117,16 @@ impl StreamingManager {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| client.clone());
+        let loopback_long_client = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| loopback_client.clone());
         Arc::new(Self {
             client,
             loopback_client,
+            loopback_long_client,
             storage,
             events,
             qr_sessions: Mutex::new(HashMap::new()),
@@ -233,7 +243,7 @@ impl StreamingManager {
             }
             StreamingPlatform::Ytm => {
                 return Err(
-                    "YouTube Music 请使用浏览器 Cookie 登录 / YouTube Music requires browser Cookie login"
+                    "YouTube Music 请使用 Google 账号窗口登录 / Please sign in to YouTube Music using Google Sign-In"
                         .into(),
                 );
             }
@@ -328,8 +338,8 @@ impl StreamingManager {
                         })
                     }
                     netease::NeteaseQrPoll::Authorized { cookie } => {
-                        self.qr_sessions.lock_or_recover().remove(session_id);
                         let account = self.finish_netease_login(&cookie, "qr").await?;
+                        self.qr_sessions.lock_or_recover().remove(session_id);
                         Ok(QrPollResult {
                             status: "authorized".into(),
                             message: "网易云音乐登录成功".into(),
@@ -368,8 +378,8 @@ impl StreamingManager {
                 qqmusic::QqQrPoll::Authorized {
                     cookie, extra_json, ..
                 } => {
-                    self.qr_sessions.lock_or_recover().remove(session_id);
                     let account = self.finish_qq_login(&cookie, &extra_json, "qq_qr").await?;
+                    self.qr_sessions.lock_or_recover().remove(session_id);
                     Ok(QrPollResult {
                         status: "authorized".into(),
                         message: "QQ 音乐登录成功".into(),
@@ -416,10 +426,10 @@ impl StreamingManager {
                     qqmusic::QqQrPoll::Authorized {
                         cookie, extra_json, ..
                     } => {
-                        self.qr_sessions.lock_or_recover().remove(session_id);
                         let account = self
                             .finish_qq_login(&cookie, &extra_json, "wechat_qr")
                             .await?;
+                        self.qr_sessions.lock_or_recover().remove(session_id);
                         Ok(QrPollResult {
                             status: "authorized".into(),
                             message: "QQ 音乐（微信）登录成功".into(),
@@ -478,6 +488,7 @@ impl StreamingManager {
                     message: "请在弹出的 Google 登录窗口中完成登录…".into(),
                     account: None,
                     expires_at,
+                    terminal_read: false,
                 },
             );
         }
@@ -515,14 +526,15 @@ impl StreamingManager {
     pub fn poll_google_login(&self, session_id: &str) -> GoogleLoginPollResult {
         let now = now_millis();
         let mut guard = self.google_sessions.lock_or_recover();
-        let Some(session) = guard.get(session_id).cloned() else {
+        guard.retain(|_, s| s.expires_at > now);
+        let Some(session) = guard.get_mut(session_id) else {
             return GoogleLoginPollResult {
                 status: "expired".into(),
                 message: "登录会话已过期，请重新点击登录".into(),
                 account: None,
             };
         };
-        if session.expires_at <= now && session.status == "pending" {
+        if session.expires_at <= now {
             guard.remove(session_id);
             return GoogleLoginPollResult {
                 status: "expired".into(),
@@ -530,13 +542,16 @@ impl StreamingManager {
                 account: None,
             };
         }
-        if session.status != "pending" {
-            guard.remove(session_id);
+        // Keep terminal state (authorized/failed/cancelled) for 15s after first read so a lost
+        // HTTP response or client retry does not falsely display "expired".
+        if session.status != "pending" && !session.terminal_read {
+            session.terminal_read = true;
+            session.expires_at = now + GOOGLE_TERMINAL_KEEP_MS;
         }
         GoogleLoginPollResult {
-            status: session.status,
-            message: session.message,
-            account: session.account,
+            status: session.status.clone(),
+            message: session.message.clone(),
+            account: session.account.clone(),
         }
     }
 
@@ -546,11 +561,12 @@ impl StreamingManager {
         status: &str,
         raw_cookie: &str,
     ) -> Result<(), String> {
+        let now = now_millis();
         let exists = {
             let guard = self.google_sessions.lock_or_recover();
             guard
                 .get(session_id)
-                .map(|s| s.expires_at > now_millis())
+                .map(|s| s.expires_at > now)
                 .unwrap_or(false)
         };
         if !exists {
@@ -563,6 +579,7 @@ impl StreamingManager {
                     if s.status == "pending" {
                         s.status = "cancelled".into();
                         s.message = "已取消 Google 登录".into();
+                        s.expires_at = s.expires_at.max(now_millis() + GOOGLE_TERMINAL_KEEP_MS);
                     }
                 }
                 Ok(())
@@ -573,6 +590,7 @@ impl StreamingManager {
                         s.status = "authorized".into();
                         s.message = "YouTube Music 登录成功".into();
                         s.account = Some(account);
+                        s.expires_at = s.expires_at.max(now_millis() + GOOGLE_TERMINAL_KEEP_MS);
                     }
                     Ok(())
                 }
@@ -580,6 +598,7 @@ impl StreamingManager {
                     if let Some(s) = self.google_sessions.lock_or_recover().get_mut(session_id) {
                         s.status = "failed".into();
                         s.message = err.clone();
+                        s.expires_at = s.expires_at.max(now_millis() + GOOGLE_TERMINAL_KEEP_MS);
                     }
                     Err(err)
                 }
@@ -588,10 +607,96 @@ impl StreamingManager {
                 if let Some(s) = self.google_sessions.lock_or_recover().get_mut(session_id) {
                     s.status = "failed".into();
                     s.message = "Google 登录未能完成，请重试".into();
+                    s.expires_at = s.expires_at.max(now_millis() + GOOGLE_TERMINAL_KEEP_MS);
                 }
                 Ok(())
             }
         }
+    }
+
+    pub async fn cancel_google_login(&self) -> Result<(), String> {
+        let now = now_millis();
+        {
+            let mut guard = self.google_sessions.lock_or_recover();
+            for session in guard.values_mut() {
+                if session.status == "pending" {
+                    session.status = "cancelled".into();
+                    session.message = "已取消 Google 登录".into();
+                    session.expires_at = now + GOOGLE_TERMINAL_KEEP_MS;
+                }
+            }
+        }
+
+        if let (Some(bridge_url), Some(bridge_token)) = (
+            self.desktop_bridge_url.as_deref(),
+            self.desktop_bridge_token.as_deref(),
+        ) {
+            if let Err(err) = self
+                .loopback_client
+                .post(format!("{bridge_url}/close-google-login"))
+                .header("X-Bridge-Token", bridge_token)
+                .send()
+                .await
+            {
+                tracing::warn!(
+                    "close-google-login desktop bridge call failed: {}",
+                    err.without_url()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn pick_desktop_folder(&self) -> Result<Option<String>, String> {
+        let (Some(bridge_url), Some(bridge_token)) = (
+            self.desktop_bridge_url.as_deref(),
+            self.desktop_bridge_token.as_deref(),
+        ) else {
+            return Err("Desktop folder picker unavailable outside desktop app".into());
+        };
+
+        let resp = self
+            .loopback_long_client
+            .post(format!("{bridge_url}/pick-folder"))
+            .header("X-Bridge-Token", bridge_token)
+            .send()
+            .await
+            .map_err(|e| format!("无法打开系统文件夹选择器: {}", e.without_url()))?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let detail = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| text.trim().to_string());
+            if detail.is_empty() {
+                return Err(format!("文件夹选择失败 (HTTP {})", status.as_u16()));
+            }
+            return Err(detail);
+        }
+
+        let val: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("文件夹选择器响应解析失败: {e}"))?;
+        if val
+            .get("cancelled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        if let Some(path) = val
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(path.to_string()));
+        }
+        if val.get("path").is_some_and(|v| v.is_null()) {
+            return Ok(None);
+        }
+        Err("文件夹选择器未返回有效路径".into())
     }
 
     async fn finish_ytm_login(&self, cookie: &str) -> Result<StreamingAccountStatus, String> {
@@ -654,7 +759,7 @@ impl StreamingManager {
         extra_json: &str,
         method: &str,
     ) -> Result<StreamingAccountStatus, String> {
-        let creds = qqmusic::parse_qq_cookie(cookie)?;
+        let creds = qqmusic::parse_qq_cookie_with_extra(cookie, Some(extra_json))?;
         let profile = match qqmusic::fetch_profile(&self.client, &creds).await {
             Ok(p) => p,
             Err(err) => {
@@ -702,7 +807,7 @@ impl StreamingManager {
 
     fn load_qq_creds(&self) -> Option<qqmusic::QqCredentials> {
         let acc = self.storage.get_streaming_account(StreamingPlatform::Tx)?;
-        qqmusic::parse_qq_cookie(&acc.cookie).ok()
+        qqmusic::parse_qq_cookie_with_extra(&acc.cookie, Some(&acc.extra_json)).ok()
     }
 
     fn load_ytm_creds(&self) -> Option<youtube::YtmCredentials> {
@@ -715,69 +820,147 @@ impl StreamingManager {
     }
 
     pub async fn library_overview(&self) -> StreamingLibraryOverview {
-        let accounts = self.list_account_statuses();
+        let mut accounts = self.list_account_statuses();
         let wy_acc = self.storage.get_streaming_account(StreamingPlatform::Wy);
         let tx_creds = self.load_qq_creds();
         let ytm_creds = self.load_ytm_creds();
 
-        let (wy_pl, wy_daily, tx_pl, ytm_pl) = tokio::join!(
+        let (wy_pl_res, wy_daily_res, tx_pl_res, ytm_pl_res) = tokio::join!(
             async {
                 if let Some(ref acc) = wy_acc {
-                    tokio::time::timeout(
+                    match tokio::time::timeout(
                         Duration::from_secs(7),
                         netease::fetch_user_playlists(&self.client, &acc.cookie, &acc.user_id),
                     )
                     .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default()
+                    {
+                        Ok(res) => Some(res),
+                        Err(_) => {
+                            tracing::warn!("NetEase fetch_user_playlists timed out");
+                            None
+                        }
+                    }
                 } else {
-                    Vec::new()
+                    None
                 }
             },
             async {
                 if let Some(ref acc) = wy_acc {
-                    tokio::time::timeout(
+                    match tokio::time::timeout(
                         Duration::from_secs(7),
                         netease::fetch_daily_recommend(&self.client, &acc.cookie),
                     )
                     .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default()
+                    {
+                        Ok(res) => Some(res),
+                        Err(_) => {
+                            tracing::warn!("NetEase fetch_daily_recommend timed out");
+                            None
+                        }
+                    }
                 } else {
-                    Vec::new()
+                    None
                 }
             },
             async {
                 if let Some(ref creds) = tx_creds {
-                    tokio::time::timeout(
+                    match tokio::time::timeout(
                         Duration::from_secs(7),
                         qqmusic::fetch_user_playlists(&self.client, creds),
                     )
                     .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default()
+                    {
+                        Ok(res) => Some(res),
+                        Err(_) => {
+                            tracing::warn!("QQ Music fetch_user_playlists timed out");
+                            None
+                        }
+                    }
                 } else {
-                    Vec::new()
+                    None
                 }
             },
             async {
                 if let Some(ref creds) = ytm_creds {
-                    tokio::time::timeout(
+                    match tokio::time::timeout(
                         Duration::from_secs(7),
                         youtube::fetch_user_playlists(&self.client, creds),
                     )
                     .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default()
+                    {
+                        Ok(res) => Some(res),
+                        Err(_) => {
+                            tracing::warn!("YouTube Music fetch_user_playlists timed out");
+                            None
+                        }
+                    }
                 } else {
-                    Vec::new()
+                    None
                 }
             },
         );
+
+        let mut wy_expired = false;
+        let wy_pl = match wy_pl_res {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => {
+                tracing::warn!("NetEase fetch_user_playlists failed: {err}");
+                if is_auth_expired_error(&err) {
+                    wy_expired = true;
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        let wy_daily = match wy_daily_res {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => {
+                tracing::warn!("NetEase fetch_daily_recommend failed: {err}");
+                if is_auth_expired_error(&err) {
+                    wy_expired = true;
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+
+        let mut tx_expired = false;
+        let tx_pl = match tx_pl_res {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => {
+                tracing::warn!("QQ Music fetch_user_playlists failed: {err}");
+                if is_auth_expired_error(&err) {
+                    tx_expired = true;
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+
+        let mut ytm_expired = false;
+        let ytm_pl = match ytm_pl_res {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => {
+                tracing::warn!("YouTube Music fetch_user_playlists failed: {err}");
+                if is_auth_expired_error(&err) {
+                    ytm_expired = true;
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+
+        for acc in &mut accounts {
+            let expired = match acc.platform {
+                StreamingPlatform::Wy => wy_expired,
+                StreamingPlatform::Tx => tx_expired,
+                StreamingPlatform::Ytm => ytm_expired,
+            };
+            if expired {
+                acc.logged_in = false;
+                acc.extra_label = "登录已过期，请重新登录".into();
+            }
+        }
 
         let mut playlists = Vec::new();
         playlists.extend(wy_pl);
@@ -1066,11 +1249,9 @@ impl StreamingManager {
             }
             Platform::Ytm => {
                 let creds = self.load_ytm_creds();
-                let anon_visitor = if creds.is_none() {
-                    self.get_or_fetch_anon_ytm_visitor().await
-                } else {
-                    None
-                };
+                // Always supply cached anonymous visitorData for unauthenticated mobile/VR clients
+                // so logged-in WEB_REMIX visitorData is never injected into ANDROID_VR/IOS/VISIONOS.
+                let anon_visitor = self.get_or_fetch_anon_ytm_visitor().await;
                 youtube::resolve_official_playback(
                     &self.client,
                     creds.as_ref(),
@@ -1099,6 +1280,17 @@ impl StreamingManager {
     }
 }
 
+fn is_auth_expired_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("session expired")
+        || lower.contains("http 401")
+        || lower.contains("code 301")
+        || err.contains("已失效")
+        || err.contains("已过期")
+        || err.contains("需要登录")
+        || err.contains("未处于登录状态")
+}
+
 fn interleave_collections(buckets: Vec<Vec<CollectionSummary>>) -> Vec<CollectionSummary> {
     let mut merged = Vec::new();
     let mut seen = HashSet::new();
@@ -1114,4 +1306,172 @@ fn interleave_collections(buckets: Vec<Vec<CollectionSummary>>) -> Vec<Collectio
         }
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_manager_with_bridge(
+        bridge_url: Option<String>,
+        bridge_token: Option<String>,
+    ) -> (Arc<StreamingManager>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Arc::new(
+            Storage::open(&dir.path().join("test.db"), dir.path().join("downloads"))
+                .expect("open storage"),
+        );
+        let (tx, _rx) = broadcast::channel(16);
+        let client = Client::builder().no_proxy().build().expect("client");
+        let loopback_client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("loopback");
+        let loopback_long_client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .expect("loopback_long");
+        let mgr = Arc::new(StreamingManager {
+            client,
+            loopback_client,
+            loopback_long_client,
+            storage,
+            events: tx,
+            qr_sessions: Mutex::new(HashMap::new()),
+            google_sessions: Mutex::new(HashMap::new()),
+            local_base_url: OnceLock::new(),
+            desktop_bridge_url: bridge_url,
+            desktop_bridge_token: bridge_token,
+            anon_ytm_visitor: tokio::sync::RwLock::new(None),
+        });
+        (mgr, dir)
+    }
+
+    #[tokio::test]
+    async fn ytm_qr_error_mentions_google_sign_in_not_cookie() {
+        let (mgr, _dir) = test_manager_with_bridge(None, None);
+        let err = mgr
+            .start_qr_login(StreamingPlatform::Ytm, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Google"));
+        assert!(!err.contains("Cookie"));
+    }
+
+    #[tokio::test]
+    async fn google_login_terminal_state_persists_across_retries_and_cancel_works() {
+        let (mgr, _dir) = test_manager_with_bridge(None, None);
+        let now = now_millis();
+        mgr.google_sessions.lock_or_recover().insert(
+            "sess_done".into(),
+            ActiveGoogleSession {
+                status: "authorized".into(),
+                message: "YouTube Music 登录成功".into(),
+                account: None,
+                expires_at: now + GOOGLE_SESSION_TTL_MS,
+                terminal_read: false,
+            },
+        );
+        mgr.google_sessions.lock_or_recover().insert(
+            "sess_pending".into(),
+            ActiveGoogleSession {
+                status: "pending".into(),
+                message: "pending".into(),
+                account: None,
+                expires_at: now + GOOGLE_SESSION_TTL_MS,
+                terminal_read: false,
+            },
+        );
+
+        // First and second polls both return "authorized" instead of deleting on first read
+        let p1 = mgr.poll_google_login("sess_done");
+        let p2 = mgr.poll_google_login("sess_done");
+        assert_eq!(p1.status, "authorized");
+        assert_eq!(p2.status, "authorized");
+
+        // Cancelling marks pending sessions as cancelled and keeps them readable
+        mgr.cancel_google_login().await.unwrap();
+        let c1 = mgr.poll_google_login("sess_pending");
+        let c2 = mgr.poll_google_login("sess_pending");
+        assert_eq!(c1.status, "cancelled");
+        assert_eq!(c2.status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn pick_desktop_folder_handles_missing_bridge_and_mock_responses() {
+        let (mgr_no_bridge, _dir1) = test_manager_with_bridge(None, None);
+        let err = mgr_no_bridge.pick_desktop_folder().await.unwrap_err();
+        assert_eq!(err, "Desktop folder picker unavailable outside desktop app");
+
+        // Spawn local mock bridge serving /pick-folder and /close-google-login
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "test_bridge_token_123456".to_string();
+        let expected_token = token.clone();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "POST /pick-folder",
+                    "200 OK",
+                    r#"{"path":"/Users/test/Music"}"#,
+                ),
+                ("POST /pick-folder", "200 OK", r#"{"cancelled":true}"#),
+                (
+                    "POST /pick-folder",
+                    "501 Not Implemented",
+                    r#"{"error":"unsupported"}"#,
+                ),
+                ("POST /close-google-login", "200 OK", r#"{"ok":true}"#),
+            ];
+            for (expected_prefix, status_line, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with(expected_prefix), "unexpected req: {req}");
+                assert!(
+                    req.to_ascii_lowercase()
+                        .contains(&format!("x-bridge-token: {expected_token}")),
+                    "missing bridge token header: {req}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let (mgr, _dir2) = test_manager_with_bridge(
+            Some(format!("http://127.0.0.1:{}", addr.port())),
+            Some(token),
+        );
+
+        assert_eq!(
+            mgr.pick_desktop_folder().await.unwrap(),
+            Some("/Users/test/Music".to_string())
+        );
+        assert_eq!(mgr.pick_desktop_folder().await.unwrap(), None);
+        assert_eq!(mgr.pick_desktop_folder().await.unwrap_err(), "unsupported");
+        mgr.cancel_google_login().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn identifies_explicit_auth_expired_errors() {
+        assert!(is_auth_expired_error(
+            "网易云登录状态已失效，请重新登录 / NetEase session expired"
+        ));
+        assert!(is_auth_expired_error(
+            "QQ 音乐登录态已失效，请重新登录 / QQ Music session expired"
+        ));
+        assert!(is_auth_expired_error(
+            "YouTube Music 登录态已失效，请重新登录 / YouTube Music session expired"
+        ));
+        assert!(!is_auth_expired_error("NetEase request failed: timed out"));
+    }
 }

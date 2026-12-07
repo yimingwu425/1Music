@@ -8,7 +8,6 @@ import {
   type StreamingPlatform,
   type Track,
 } from './api/client';
-import { LiquidGlassFilters } from './components/LiquidGlass';
 import { PlayBar } from './components/PlayBar';
 import { PlaybackErrorBanner } from './components/PlaybackErrorBanner';
 import { Sidebar } from './components/Sidebar';
@@ -85,7 +84,7 @@ function AppInner() {
     [],
   );
 
-  // Parabolic iOS overscroll damping on the main content scroll container
+  // Neutralized overscroll refs for native macOS smooth scrolling
   const { containerRef: scrollContainerRef, contentRef: scrollContentRef } = useOverScroll(
     !store.settings.reduceMotion,
   );
@@ -249,6 +248,14 @@ function AppInner() {
     [store.streamingAccounts],
   );
 
+  const streamingAccountsSig = useMemo(
+    () =>
+      store.streamingAccounts
+        .map((a) => `${a.platform}:${a.loggedIn ? a.updatedAt : 0}`)
+        .join('|'),
+    [store.streamingAccounts],
+  );
+
   const handlePrev = useCallback(() => {
     audioReactiveEngine.resumeIfSuspended();
     void api.playerCommand('prev').catch(() => {});
@@ -269,7 +276,6 @@ function AppInner() {
 
   return (
     <div ref={stageBackdropRef} className="app-recede-stage">
-      <LiquidGlassFilters />
       <div ref={appShellRef} className="app-shell">
         <Sidebar
           mode={store.settings.appMode}
@@ -296,22 +302,25 @@ function AppInner() {
             t={store.t}
           />
 
+          {store.player.status === 'failed' && store.player.failure && !store.detailOpen && (
+            <div className="stage-banner-slot">
+              <PlaybackErrorBanner
+                mode={store.settings.appMode}
+                failure={store.player.failure}
+                track={store.player.track}
+                language={store.settings.language}
+                streamingAccounts={store.streamingAccounts}
+                onRetry={handleRetry}
+                onResync={() => void store.resyncSources()}
+                onDownload={(tr) => void store.enqueueDownloads([tr])}
+                onOpenLogin={handleOpenLogin}
+                t={store.t}
+              />
+            </div>
+          )}
+
           <main ref={scrollContainerRef} className="stage-scroll">
             <div ref={scrollContentRef} className="stage-inner">
-              {store.player.status === 'failed' && store.player.failure && !store.detailOpen && (
-                <PlaybackErrorBanner
-                  mode={store.settings.appMode}
-                  failure={store.player.failure}
-                  track={store.player.track}
-                  language={store.settings.language}
-                  onRetry={handleRetry}
-                  onResync={() => void store.resyncSources()}
-                  onDownload={(tr) => void store.enqueueDownloads([tr])}
-                  onOpenLogin={handleOpenLogin}
-                  t={store.t}
-                />
-              )}
-
               {activeCollection ? (
                 <CollectionDetailView
                   mode={store.settings.appMode}
@@ -346,6 +355,7 @@ function AppInner() {
                   {store.tab === 'discover' && (
                     <DiscoverView
                       language={store.settings.language}
+                      accountsSig={streamingAccountsSig}
                       liquidGlassEnabled={store.settings.liquidGlassEnabled}
                       onOpenCollection={handleOpenCollection}
                       t={store.t}
@@ -354,6 +364,7 @@ function AppInner() {
 
                   {store.tab === 'rankings' && (
                     <RankingsView
+                      accountsSig={streamingAccountsSig}
                       liquidGlassEnabled={store.settings.liquidGlassEnabled}
                       onOpenCollection={handleOpenCollection}
                       t={store.t}
@@ -402,6 +413,8 @@ function AppInner() {
                   {store.tab === 'downloads' && (
                     <DownloadView
                       downloads={store.downloads}
+                      onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onNotifyError={(msg) => store.pushToast(msg, 'error')}
                       onGoSearch={() => handleSelectTab('search')}
                       t={store.t}
                     />
@@ -445,6 +458,7 @@ function AppInner() {
                       onTogglePlugin={store.togglePlugin}
                       onUninstallPlugin={store.uninstallPlugin}
                       onSetPluginCredential={store.setPluginCredential}
+                      onNotifyInfo={(msg) => store.pushToast(msg, 'info')}
                       onNotifyError={(msg) => store.pushToast(msg, 'error')}
                       t={store.t}
                     />
@@ -457,6 +471,8 @@ function AppInner() {
           <PlayBar
             mode={store.settings.appMode}
             player={store.player}
+            buffering={store.buffering}
+            queue={store.queue}
             progress={store.localProgress}
             duration={store.localDuration}
             isSaved={currentTrackSaved}
@@ -465,10 +481,14 @@ function AppInner() {
             liquidGlassEnabled={store.settings.liquidGlassEnabled}
             reduceMotion={store.settings.reduceMotion}
             onTogglePlay={() => void store.togglePlayPause()}
+            onRetry={handleRetry}
             onPrev={handlePrev}
             onNext={handleNext}
             onSeek={(secs) => void store.seekTo(secs)}
+            onScrubbingChange={store.setScrubbing}
             onVolume={(vol) => void store.setVolume(vol)}
+            onChangePlayMode={(m) => void store.setPlayMode(m)}
+            onSelectQueueTrack={(tr) => void store.jumpQueueTrack(tr)}
             onChangePlayQuality={(q) => void store.changePlayQuality(q)}
             onChangeDownloadQuality={(q) => void store.changeDownloadQuality(q)}
             onToggleSave={(track) => void store.toggleSaveTrack(track)}
@@ -495,6 +515,9 @@ function AppInner() {
         <PlayDetailView
           mode={store.settings.appMode}
           player={store.player}
+          buffering={store.buffering}
+          queue={store.queue}
+          streamingAccounts={store.streamingAccounts}
           progress={store.localProgress}
           duration={store.localDuration}
           isSaved={currentTrackSaved}
@@ -510,7 +533,10 @@ function AppInner() {
           onPrev={handlePrev}
           onNext={handleNext}
           onSeek={(secs) => void store.seekTo(secs)}
+          onScrubbingChange={store.setScrubbing}
           onVolume={(vol) => void store.setVolume(vol)}
+          onChangePlayMode={(m) => void store.setPlayMode(m)}
+          onSelectQueueTrack={(tr) => void store.jumpQueueTrack(tr)}
           onChangePlayQuality={(q) => void store.changePlayQuality(q)}
           onChangeDownloadQuality={(q) => void store.changeDownloadQuality(q)}
           onToggleSave={(track) => void store.toggleSaveTrack(track)}
