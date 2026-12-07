@@ -1,9 +1,15 @@
+import { useState } from 'react';
 import {
+  AlertCircle,
   Download,
   Heart,
   Maximize2,
   MessageSquareQuote,
   Music,
+  Repeat,
+  Repeat1,
+  RotateCcw,
+  Shuffle,
   SkipBack,
   SkipForward,
   Volume2,
@@ -14,6 +20,7 @@ import {
   formatTime,
   qualityLabel,
   type AppMode,
+  type PlayMode,
   type PlayerSnapshot,
   type Quality,
   type Track,
@@ -23,11 +30,20 @@ import { useSharedArtwork } from '../motion/sharedArtworkStore';
 import { LiquidGlassSurface } from './LiquidGlass';
 import { PlayPauseMorphButton } from './PlayPauseMorphButton';
 import { QualityPopover } from './QualityPopover';
+import { QueuePopover } from './QueuePopover';
 import { ScrubBar } from './ScrubBar';
+
+function nextPlayMode(mode: PlayMode): PlayMode {
+  if (mode === 'listloop') return 'singleloop';
+  if (mode === 'singleloop') return 'shuffle';
+  return 'listloop';
+}
 
 interface PlayBarProps {
   mode: AppMode;
   player: PlayerSnapshot;
+  buffering?: boolean;
+  queue: Track[];
   progress: number;
   duration: number;
   isSaved: boolean;
@@ -36,10 +52,14 @@ interface PlayBarProps {
   liquidGlassEnabled: boolean;
   reduceMotion: boolean;
   onTogglePlay: () => void;
+  onRetry: () => void;
   onPrev: () => void;
   onNext: () => void;
   onSeek: (secs: number) => void;
+  onScrubbingChange?: (dragging: boolean) => void;
   onVolume: (vol: number) => void;
+  onChangePlayMode: (mode: PlayMode) => void;
+  onSelectQueueTrack: (track: Track) => void;
   onChangePlayQuality: (q: Quality) => void;
   onChangeDownloadQuality: (q: Quality) => void;
   onToggleSave: (track: Track) => void;
@@ -51,6 +71,8 @@ interface PlayBarProps {
 export function PlayBar({
   mode,
   player,
+  buffering = false,
+  queue,
   progress,
   duration,
   isSaved,
@@ -59,10 +81,14 @@ export function PlayBar({
   liquidGlassEnabled,
   reduceMotion,
   onTogglePlay,
+  onRetry,
   onPrev,
   onNext,
   onSeek,
+  onScrubbingChange,
   onVolume,
+  onChangePlayMode,
+  onSelectQueueTrack,
   onChangePlayQuality,
   onChangeDownloadQuality,
   onToggleSave,
@@ -71,20 +97,24 @@ export function PlayBar({
   t,
 }: PlayBarProps) {
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
+  const [previewProgress, setPreviewProgress] = useState<number | null>(null);
   const track = player.track;
   if (!track) return null;
 
-  const remaining = Math.max(0, duration - progress);
+  const shownProgress = previewProgress ?? progress;
+  const remaining = Math.max(0, duration - shownProgress);
   const badgeText = qualityLabel(player.resolvedQuality ?? playQuality);
   const coverHidden = hiddenKeys.has('mini-player-artwork');
   const allowDownload = canDownloadTrack(track, mode);
+  const isFailed = player.status === 'failed';
+  const playModeLabel = t(`player.playMode.${player.playMode}` as TranslationKey);
 
   return (
     <div className="playbar-wrap">
       <LiquidGlassSurface
         enabled={liquidGlassEnabled}
         variant="bar"
-        className="playbar"
+        className={`playbar${isFailed ? ' failed' : ''}`}
         data-testid="playbar"
       >
         {/* Left: Pure single-row transport controls with MeloX morph play/pause */}
@@ -100,7 +130,7 @@ export function PlayBar({
 
           <PlayPauseMorphButton
             isPlaying={player.status === 'playing'}
-            isResolving={player.status === 'resolving'}
+            isResolving={player.status === 'resolving' || buffering}
             reduceMotion={reduceMotion}
             size="bar"
             className="transport-btn primary"
@@ -146,23 +176,46 @@ export function PlayBar({
 
           <div className="playbar-lcd-info">
             <div className="playbar-lcd-title">{track.name}</div>
-            <div className="playbar-lcd-sub">
-              {player.status === 'resolving'
-                ? t('player.resolving', { source: player.resolvingSource || '…' })
-                : `${track.singer}${track.albumName ? ` — ${track.albumName}` : ''}`}
+            <div className={`playbar-lcd-sub${isFailed ? ' failed' : ''}`}>
+              {isFailed ? (
+                <span className="playbar-failed-inline">
+                  <AlertCircle size={12} strokeWidth={2} />
+                  <span>{t('player.failedHint')}</span>
+                </span>
+              ) : player.status === 'resolving' ? (
+                t('player.resolving', { source: player.resolvingSource || '…' })
+              ) : buffering ? (
+                t('player.buffering')
+              ) : (
+                `${track.singer}${track.albumName ? ` — ${track.albumName}` : ''}`
+              )}
             </div>
           </div>
 
           <div className="playbar-lcd-times tabular">
-            <span>{formatTime(progress)}</span>
+            <span>{formatTime(shownProgress)}</span>
             <span className="playbar-lcd-sep">/</span>
             <span>-{formatTime(remaining)}</span>
           </div>
         </button>
 
-        {/* Right: Quality + Volume + Save + Download + Lyrics toggle */}
+        {/* Right: Retry (if failed) + Quality + Volume + PlayMode + Queue + Save + Download + Lyrics */}
         <div className="playbar-right">
+          {isFailed && (
+            <button
+              type="button"
+              className="playbar-retry-pill"
+              onClick={onRetry}
+              title={t('player.retry')}
+              data-testid="playbar-retry-btn"
+            >
+              <RotateCcw size={12} strokeWidth={2.1} />
+              <span>{t('player.retry')}</span>
+            </button>
+          )}
+
           <QualityPopover
+            mode={mode}
             playQuality={playQuality}
             downloadQuality={downloadQuality}
             badgeText={badgeText}
@@ -194,6 +247,33 @@ export function PlayBar({
               onChange={onVolume}
             />
           </div>
+
+          <button
+            type="button"
+            className={`icon-btn${player.playMode !== 'listloop' ? ' active' : ''}`}
+            style={{ width: 30, height: 30 }}
+            onClick={() => onChangePlayMode(nextPlayMode(player.playMode))}
+            title={playModeLabel}
+            aria-label={playModeLabel}
+            data-testid="playbar-mode-btn"
+          >
+            {player.playMode === 'singleloop' ? (
+              <Repeat1 size={15} strokeWidth={1.85} />
+            ) : player.playMode === 'shuffle' ? (
+              <Shuffle size={15} strokeWidth={1.85} />
+            ) : (
+              <Repeat size={15} strokeWidth={1.85} />
+            )}
+          </button>
+
+          <QueuePopover
+            queue={queue}
+            currentTrackId={track.id}
+            queueIndex={player.queueIndex}
+            variant="bar"
+            onSelectTrack={onSelectQueueTrack}
+            t={t}
+          />
 
           <button
             type="button"
@@ -236,6 +316,8 @@ export function PlayBar({
             variant="bar"
             ariaLabel="Seek"
             onChange={onSeek}
+            onPreview={setPreviewProgress}
+            onDragChange={onScrubbingChange}
           />
         </div>
       </LiquidGlassSurface>

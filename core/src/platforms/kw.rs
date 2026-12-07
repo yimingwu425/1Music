@@ -110,8 +110,8 @@ pub async fn search(
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| {
-                if s.starts_with("http") {
-                    s.to_string()
+                if s.starts_with("http://") || s.starts_with("https://") {
+                    upgrade_kuwo_pic_url(s)
                 } else {
                     format!(
                         "https://img4.kuwo.cn/star/albumcover/{}",
@@ -156,6 +156,29 @@ pub async fn search(
     Ok(tracks)
 }
 
+fn upgrade_kuwo_pic_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if parsed.scheme() == "http" {
+            let _ = parsed.set_scheme("https");
+        }
+        // Kuwo's TLS certificate covers `*.kuwo.cn` (single-level wildcard),
+        // not `imgN.kwcdn.kuwo.cn`; rewriting to `img4.kuwo.cn` serves the
+        // identical path over valid HTTPS.
+        if let Some(host) = parsed.host_str() {
+            if host.to_ascii_lowercase().ends_with(".kwcdn.kuwo.cn") {
+                let _ = parsed.set_host(Some("img4.kuwo.cn"));
+            }
+        }
+        return parsed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub async fn fetch_pic(client: &Client, songmid: &str) -> Result<Option<String>, String> {
     let url = format!(
         "http://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid={songmid}"
@@ -170,7 +193,7 @@ pub async fn fetch_pic(client: &Client, songmid: &str) -> Result<Option<String>,
         .map_err(|e| e.to_string())?;
     let trimmed = body.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Ok(Some(trimmed.to_string()))
+        Ok(Some(upgrade_kuwo_pic_url(trimmed)))
     } else {
         Ok(None)
     }
@@ -258,4 +281,27 @@ pub async fn fetch_lyric(client: &Client, track: &Track) -> Result<LyricBundle, 
         lyric: cleaned,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_kuwo_pic_urls_to_valid_https() {
+        assert_eq!(
+            upgrade_kuwo_pic_url(
+                "http://img1.kwcdn.kuwo.cn/star/albumcover/500/28/42/1776247091.jpg"
+            ),
+            "https://img4.kuwo.cn/star/albumcover/500/28/42/1776247091.jpg"
+        );
+        assert_eq!(
+            upgrade_kuwo_pic_url("http://img4.kuwo.cn/pic_music/500/s4s22/66/2071426002.jpg"),
+            "https://img4.kuwo.cn/pic_music/500/s4s22/66/2071426002.jpg"
+        );
+        assert_eq!(
+            upgrade_kuwo_pic_url("https://img4.kuwo.cn/star/albumcover/120/test.jpg"),
+            "https://img4.kuwo.cn/star/albumcover/120/test.jpg"
+        );
+    }
 }

@@ -1,7 +1,9 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  ChevronRight,
   FileCode2,
   FlaskConical,
+  FolderOpen,
   KeyRound,
   LogIn,
   LogOut,
@@ -12,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  ApiError,
   api,
   qualityLabel,
   type AppMode,
@@ -53,6 +56,7 @@ export interface SettingsViewProps {
   onTogglePlugin: (id: string, enabled: boolean) => Promise<void>;
   onUninstallPlugin: (id: string) => Promise<void>;
   onSetPluginCredential: (id: string, token: string | null) => Promise<boolean | void>;
+  onNotifyInfo?: (msg: string) => void;
   onNotifyError: (msg: string) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
@@ -107,11 +111,14 @@ export function SettingsView({
   onTogglePlugin,
   onUninstallPlugin,
   onSetPluginCredential,
+  onNotifyInfo,
   onNotifyError,
   t,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<{ base: string; value: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [folderPickerAvailable, setFolderPickerAvailable] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [tokenCopied, setTokenCopied] = useState(false);
   const [loggingOutPlatform, setLoggingOutPlatform] = useState<StreamingPlatform | null>(null);
@@ -148,11 +155,21 @@ export function SettingsView({
   const downloadDir =
     draft && draft.base === settings.downloadDir ? draft.value : settings.downloadDir;
 
-  const getResolverConfig = (kind: ResolverKind): ResolverConfig => {
+  const getPersistedResolver = (kind: ResolverKind): ResolverConfig =>
+    resolvers.find((r) => r.kind === kind) ?? defaultResolver(kind);
+
+  const getResolverConfig = (kind: ResolverKind): ResolverConfig =>
+    resolverDrafts[kind] ?? getPersistedResolver(kind);
+
+  const isResolverDirty = (kind: ResolverKind): boolean => {
+    const d = resolverDrafts[kind];
+    if (!d) return false;
+    const base = getPersistedResolver(kind);
     return (
-      resolverDrafts[kind] ??
-      resolvers.find((r) => r.kind === kind) ??
-      defaultResolver(kind)
+      d.enabled !== base.enabled ||
+      d.endpoint !== base.endpoint ||
+      d.credential !== base.credential ||
+      d.unmServers !== base.unmServers
     );
   };
 
@@ -175,16 +192,55 @@ export function SettingsView({
     }
   };
 
+  const handleToggleResolver = async (kind: ResolverKind) => {
+    const cur = getResolverConfig(kind);
+    const nextCfg: ResolverConfig = { ...cur, enabled: !cur.enabled, kind };
+    patchResolverDraft(kind, { enabled: nextCfg.enabled });
+    // Persist toggle immediately when disabling or when an endpoint is already configured
+    if (!nextCfg.enabled || nextCfg.endpoint.trim()) {
+      await handleSaveResolver(nextCfg);
+    }
+  };
+
   const handleSaveDir = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = downloadDir.trim();
     if (!trimmed) return;
     setSaving(true);
     try {
-      await onUpdateSettings({ downloadDir: trimmed }, true);
-      setDraft(null);
+      const ok = await onUpdateSettings({ downloadDir: trimmed }, true);
+      if (ok !== false) {
+        setDraft(null);
+      }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handlePickFolder = async () => {
+    if (pickingFolder || saving) return;
+    setPickingFolder(true);
+    try {
+      const res = await api.pickDesktopFolder();
+      if (res.path && res.path.trim()) {
+        const chosen = res.path.trim();
+        setDraft({ base: settings.downloadDir, value: chosen });
+        const ok = await onUpdateSettings({ downloadDir: chosen }, true);
+        if (ok !== false) {
+          setDraft(null);
+        }
+      }
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 400 || err.status === 501)) {
+        setFolderPickerAvailable(false);
+        if (onNotifyInfo) {
+          onNotifyInfo(t('settings.chooseFolderUnavailable'));
+        }
+      } else {
+        onNotifyError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setPickingFolder(false);
     }
   };
 
@@ -217,7 +273,7 @@ export function SettingsView({
     e.target.value = '';
     if (!file || uploading) return;
     if (file.size > 2 * 1024 * 1024) {
-      onNotifyError('Script exceeds 2 MiB size limit');
+      onNotifyError(t('settings.lxFileTooLarge'));
       return;
     }
     setUploading(true);
@@ -236,7 +292,7 @@ export function SettingsView({
     e.target.value = '';
     if (!file || uploading) return;
     if (file.size > 4 * 1024 * 1024) {
-      onNotifyError('Plugin archive exceeds 4 MiB size limit');
+      onNotifyError(t('settings.pluginFileTooLarge'));
       return;
     }
     setUploading(true);
@@ -275,7 +331,7 @@ export function SettingsView({
         <h1 className="page-title">{t('settings.title')}</h1>
       </div>
 
-      {/* Section 1: General & Dual Mode */}
+      {/* Section 1: Clean Core Settings */}
       <h2 className="settings-section-title">{t('settings.sectionGeneral')}</h2>
       <div className="settings-list">
         <div className="setting-row">
@@ -305,9 +361,9 @@ export function SettingsView({
           </div>
         </div>
 
-        {/* Official Streaming Platform Accounts quick management */}
+        {/* Official Streaming Platform Accounts */}
         <div className="setting-row setting-row-block">
-          <div className="setting-label" style={{ marginBottom: 10 }}>
+          <div className="setting-label" style={{ marginBottom: 6 }}>
             {t('settings.sectionStreamingAccounts')}
           </div>
           <div className="settings-account-list">
@@ -318,6 +374,11 @@ export function SettingsView({
                   <div className="settings-account-info">
                     <span className={`platform-dot platform-dot-${acc.platform}`} />
                     <span className="settings-account-name">{label}</span>
+                    {acc.platform === 'ytm' && (
+                      <span className="ext-badge experimental-badge">
+                        {t('streaming.experimental')}
+                      </span>
+                    )}
                     <span className="settings-account-status">
                       {acc.loggedIn
                         ? `${acc.nickname || acc.userId}${acc.extraLabel ? ` · ${acc.extraLabel}` : ''}`
@@ -350,6 +411,7 @@ export function SettingsView({
           </div>
         </div>
 
+        {/* Download Directory with Desktop Folder Picker */}
         <form className="setting-row" onSubmit={(e) => void handleSaveDir(e)}>
           <label className="setting-label" htmlFor="settings-download-dir">
             {t('settings.downloadDir')}
@@ -370,6 +432,18 @@ export function SettingsView({
               }}
               data-testid="settings-download-dir"
             />
+            {folderPickerAvailable && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={pickingFolder || saving}
+                onClick={() => void handlePickFolder()}
+                data-testid="settings-pick-folder"
+              >
+                <FolderOpen size={14} strokeWidth={1.85} />
+                <span>{t('settings.chooseFolder')}</span>
+              </button>
+            )}
             <button
               type="submit"
               className="btn-primary"
@@ -454,430 +528,534 @@ export function SettingsView({
         </div>
       </div>
 
-      {/* Section 2: Motion & Visual Materials */}
-      <h2 className="settings-section-title">{t('settings.sectionMotion')}</h2>
-      <div className="settings-list">
-        <div className="setting-row">
-          <span className="setting-label">{t('settings.liquidGlass')}</span>
-          <button
-            type="button"
-            className={`toggle-pill${settings.liquidGlassEnabled ? ' on' : ''}`}
-            aria-pressed={settings.liquidGlassEnabled}
-            onClick={() =>
-              void onUpdateSettings({ liquidGlassEnabled: !settings.liquidGlassEnabled }, true)
-            }
-          >
-            <span className="toggle-knob" />
-          </button>
-        </div>
+      {/* Collapsible Advanced & Extension Sections */}
+      <h2 className="settings-section-title" style={{ marginTop: 36 }}>
+        {t('settings.sectionAdvanced')}
+      </h2>
 
-        <div className="setting-row">
-          <span className="setting-label">{t('settings.flowingLight')}</span>
-          <button
-            type="button"
-            className={`toggle-pill${settings.flowingLightEnabled ? ' on' : ''}`}
-            aria-pressed={settings.flowingLightEnabled}
-            onClick={() =>
-              void onUpdateSettings({ flowingLightEnabled: !settings.flowingLightEnabled }, true)
-            }
-          >
-            <span className="toggle-knob" />
-          </button>
-        </div>
-
-        <div className="setting-row">
-          <span className="setting-label">{t('settings.reduceMotion')}</span>
-          <button
-            type="button"
-            className={`toggle-pill${settings.reduceMotion ? ' on' : ''}`}
-            aria-pressed={settings.reduceMotion}
-            onClick={() =>
-              void onUpdateSettings({ reduceMotion: !settings.reduceMotion }, true)
-            }
-          >
-            <span className="toggle-knob" />
-          </button>
-        </div>
-
-        <div className="setting-row">
-          <span className="setting-label">{t('settings.playerTransitionMs')}</span>
-          <div className="segmented" role="group">
-            {PLAYER_TRANSITION_TIERS.map((ms) => (
+      <div className="settings-advanced-stack">
+        {/* Advanced 1: Motion & Visual Tuning */}
+        <details className="settings-advanced-group" data-testid="advanced-group-motion">
+          <summary className="settings-advanced-summary">
+            <ChevronRight size={15} strokeWidth={2.2} className="settings-advanced-chevron" />
+            <span className="settings-advanced-title">{t('settings.sectionMotion')}</span>
+          </summary>
+          <div className="settings-advanced-body">
+            <div className="setting-row setting-row-split">
+              <span className="setting-label">{t('settings.liquidGlass')}</span>
               <button
-                key={ms}
                 type="button"
-                className={`seg-btn tabular${settings.playerTransitionMs === ms ? ' active' : ''}`}
-                aria-pressed={settings.playerTransitionMs === ms}
-                onClick={() => void onUpdateSettings({ playerTransitionMs: ms }, true)}
+                role="switch"
+                className={`toggle-pill${settings.liquidGlassEnabled ? ' on' : ''}`}
+                aria-checked={settings.liquidGlassEnabled}
+                onClick={() =>
+                  void onUpdateSettings({ liquidGlassEnabled: !settings.liquidGlassEnabled }, true)
+                }
               >
-                {ms}ms
+                <span className="toggle-knob" />
               </button>
-            ))}
-          </div>
-        </div>
-      </div>
+            </div>
 
-      {/* Section 3: Third-Party HTTP Resolvers (Meting / CHKSZ / UNM) */}
-      <h2 className="settings-section-title">{t('settings.sectionResolvers')}</h2>
-      <div className="settings-list">
-        <div className="setting-row">
-          <div>
-            <span className="setting-label">{t('settings.resolversEnable')}</span>
-            <p className="setting-hint">{t('settings.resolversHint')}</p>
-          </div>
-          <button
-            type="button"
-            className={`toggle-pill${settings.thirdPartyResolversEnabled ? ' on' : ''}`}
-            aria-pressed={settings.thirdPartyResolversEnabled}
-            onClick={() =>
-              void onUpdateSettings(
-                { thirdPartyResolversEnabled: !settings.thirdPartyResolversEnabled },
-                true,
-              )
-            }
-            data-testid="resolvers-master-toggle"
-          >
-            <span className="toggle-knob" />
-          </button>
-        </div>
+            <div className="setting-row setting-row-split">
+              <span className="setting-label">{t('settings.flowingLight')}</span>
+              <button
+                type="button"
+                role="switch"
+                className={`toggle-pill${settings.flowingLightEnabled ? ' on' : ''}`}
+                aria-checked={settings.flowingLightEnabled}
+                onClick={() =>
+                  void onUpdateSettings(
+                    { flowingLightEnabled: !settings.flowingLightEnabled },
+                    true,
+                  )
+                }
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
 
-        <div className="setting-row">
-          <span className="setting-label">{t('settings.resolverTestId')}</span>
-          <input
-            type="text"
-            className="text-input"
-            style={{ maxWidth: 220 }}
-            value={testSongId}
-            onChange={(e) => setTestSongId(e.target.value)}
-            placeholder="22676167"
-          />
-        </div>
+            <div className="setting-row setting-row-split">
+              <span className="setting-label">{t('settings.reduceMotion')}</span>
+              <button
+                type="button"
+                role="switch"
+                className={`toggle-pill${settings.reduceMotion ? ' on' : ''}`}
+                aria-checked={settings.reduceMotion}
+                onClick={() =>
+                  void onUpdateSettings({ reduceMotion: !settings.reduceMotion }, true)
+                }
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
 
-        <div className="resolver-grid">
-          {RESOLVER_KINDS.map((kind) => {
-            const cfg = getResolverConfig(kind);
-            const testRes = testResults[kind];
-            return (
-              <div key={kind} className="extension-card" data-testid={`resolver-card-${kind}`}>
-                <div className="extension-card-head">
-                  <strong className="extension-card-title">{kind.toUpperCase()}</strong>
+            <div className="setting-row">
+              <span className="setting-label">{t('settings.playerTransitionMs')}</span>
+              <div className="segmented" role="group">
+                {PLAYER_TRANSITION_TIERS.map((ms) => (
                   <button
+                    key={ms}
                     type="button"
-                    className={`toggle-pill${cfg.enabled ? ' on' : ''}`}
-                    aria-pressed={cfg.enabled}
-                    onClick={() => patchResolverDraft(kind, { enabled: !cfg.enabled })}
+                    className={`seg-btn tabular${settings.playerTransitionMs === ms ? ' active' : ''}`}
+                    aria-pressed={settings.playerTransitionMs === ms}
+                    onClick={() => void onUpdateSettings({ playerTransitionMs: ms }, true)}
                   >
-                    <span className="toggle-knob" />
+                    {ms}ms
                   </button>
-                </div>
-
-                <label className="ext-field">
-                  <span>{t('settings.resolverEndpoint')}</span>
-                  <input
-                    type="url"
-                    className="text-input"
-                    placeholder={
-                      kind === 'meting'
-                        ? 'https://host/api.php'
-                        : kind === 'chksz'
-                          ? 'https://api.chksz.com'
-                          : 'https://host/match'
-                    }
-                    value={cfg.endpoint}
-                    onChange={(e) => patchResolverDraft(kind, { endpoint: e.target.value })}
-                  />
-                </label>
-
-                <label className="ext-field">
-                  <span>{t('settings.resolverCredential')}</span>
-                  <input
-                    type="password"
-                    className="text-input"
-                    value={cfg.credential}
-                    onChange={(e) => patchResolverDraft(kind, { credential: e.target.value })}
-                  />
-                </label>
-
-                {kind === 'unm' && (
-                  <label className="ext-field">
-                    <span>{t('settings.resolverUnmServers')}</span>
-                    <input
-                      type="text"
-                      className="text-input"
-                      value={cfg.unmServers}
-                      onChange={(e) => patchResolverDraft(kind, { unmServers: e.target.value })}
-                    />
-                  </label>
-                )}
-
-                <div className="ext-card-actions">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => void handleSaveResolver(cfg)}
-                  >
-                    {t('settings.resolverSaveBtn')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={testingKind === kind || !cfg.endpoint.trim()}
-                    onClick={() => void handleTestResolver(kind)}
-                  >
-                    <FlaskConical size={13} strokeWidth={1.9} />
-                    <span>{t('settings.resolverTestBtn')}</span>
-                  </button>
-                </div>
-
-                {testRes && (
-                  <div className={`resolver-test-box${testRes.ok ? ' ok' : ' fail'}`}>
-                    <div className="resolver-test-meta tabular">
-                      <span>{testRes.ok ? 'OK' : 'FAIL'}</span>
-                      {testRes.httpStatus && <span>HTTP {testRes.httpStatus}</span>}
-                      {testRes.contentType && <span>{testRes.contentType}</span>}
-                      <span>{testRes.elapsedMs}ms</span>
-                    </div>
-                    {testRes.url && <pre className="resolver-test-pre">{testRes.url}</pre>}
-                    {testRes.requestError && (
-                      <pre className="resolver-test-pre">{testRes.requestError}</pre>
-                    )}
-                    {testRes.responseBody && (
-                      <pre className="resolver-test-pre">{testRes.responseBody}</pre>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Section 4: LX Music Custom Source Scripts */}
-      <div className="settings-section-header">
-        <h2 className="settings-section-title">{t('settings.sectionLxSources')}</h2>
-        <div className="settings-section-actions">
-          <input
-            ref={lxFileInputRef}
-            type="file"
-            accept=".js,text/javascript,application/javascript"
-            style={{ display: 'none' }}
-            onChange={(e) => void handleLxFileSelected(e)}
-          />
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={uploading}
-            onClick={() => lxFileInputRef.current?.click()}
-            data-testid="lx-import-btn"
-          >
-            <Upload size={14} strokeWidth={1.9} />
-            <span>{t('settings.lxImportBtn')}</span>
-          </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => void onResyncSources()}
-          >
-            <RefreshCw size={14} strokeWidth={1.9} />
-            <span>{t('player.resync')}</span>
-          </button>
-        </div>
-      </div>
-      <div className="extension-list">
-        {sourceList.map((src) => (
-          <div key={src.id} className="extension-row">
-            <FileCode2 size={16} strokeWidth={1.8} style={{ flexShrink: 0, opacity: 0.7 }} />
-            <div className="extension-row-main">
-              <div className="extension-row-title">
-                <span>{src.name}</span>
-                {src.version && <span className="ext-badge">v{src.version}</span>}
-                <span className="ext-badge">
-                  {src.origin === 'imported'
-                    ? t('settings.lxOriginImported')
-                    : t('settings.lxOriginSynced')}
-                </span>
-                <span className="ext-badge tabular">{Math.round(src.avgScore)} pts</span>
-              </div>
-              <div className="extension-row-sub">
-                {src.declaredPlatforms.join(', ') || src.initError || src.syncRepo}
+                ))}
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              className={`toggle-pill${src.enabled ? ' on' : ''}`}
-              aria-checked={src.enabled}
-              aria-label={src.name}
-              onClick={() => void onToggleLxScript(src.id, !src.enabled)}
-            >
-              <span className="toggle-knob" />
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => void onDeleteLxScript(src.id)}
-              title={t('downloads.action.remove')}
-              aria-label={t('downloads.action.remove')}
-            >
-              <Trash2 size={14} strokeWidth={1.8} />
-            </button>
           </div>
-        ))}
-      </div>
+        </details>
 
-      {/* Section 5: Native .melox-plugin Isolated Sandbox Plugins */}
-      <div className="settings-section-header">
-        <h2 className="settings-section-title">{t('settings.sectionPlugins')}</h2>
-        <div className="settings-section-actions">
-          <input
-            ref={pluginFileInputRef}
-            type="file"
-            accept=".melox-plugin,.zip,application/zip"
-            style={{ display: 'none' }}
-            onChange={(e) => void handlePluginFileSelected(e)}
-          />
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={uploading}
-            onClick={() => pluginFileInputRef.current?.click()}
-            data-testid="plugin-install-btn"
-          >
-            <PackagePlus size={14} strokeWidth={1.9} />
-            <span>{t('settings.pluginInstallBtn')}</span>
-          </button>
-        </div>
-      </div>
-
-      {plugins.length === 0 ? (
-        <div className="extension-empty">{t('settings.pluginEmpty')}</div>
-      ) : (
-        <div className="extension-list">
-          {plugins.map((pl) => (
-            <div key={pl.id} className="extension-card">
-              <div className="extension-card-head">
-                <div>
-                  <strong className="extension-card-title">
-                    {pl.name} <span className="ext-badge">v{pl.version}</span>
-                    {pl.hasCredential && <span className="ext-badge">TOKEN ✓</span>}
-                  </strong>
-                  <div className="extension-row-sub">
-                    {pl.id} · {pl.capabilities.join(', ')}
-                  </div>
-                </div>
-                <div className="ext-card-actions">
-                  <button
-                    type="button"
-                    role="switch"
-                    className={`toggle-pill${pl.enabled ? ' on' : ''}`}
-                    aria-checked={pl.enabled}
-                    aria-label={pl.name}
-                    onClick={() => void onTogglePlugin(pl.id, !pl.enabled)}
-                  >
-                    <span className="toggle-knob" />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => void handleOpenDiagnostics(pl.id)}
-                    title={t('settings.pluginDiagnostics')}
-                    aria-label={t('settings.pluginDiagnostics')}
-                  >
-                    <Terminal size={14} strokeWidth={1.8} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => void onUninstallPlugin(pl.id)}
-                    title={t('downloads.action.remove')}
-                    aria-label={t('downloads.action.remove')}
-                  >
-                    <Trash2 size={14} strokeWidth={1.8} />
-                  </button>
-                </div>
+        {/* Advanced 2: Third-Party HTTP Resolvers (Meting / CHKSZ / UNM) */}
+        <details className="settings-advanced-group" data-testid="advanced-group-resolvers">
+          <summary className="settings-advanced-summary">
+            <ChevronRight size={15} strokeWidth={2.2} className="settings-advanced-chevron" />
+            <span className="settings-advanced-title">{t('settings.sectionResolvers')}</span>
+            {settings.thirdPartyResolversEnabled && (
+              <span className="ext-badge">ON</span>
+            )}
+          </summary>
+          <div className="settings-advanced-body">
+            <div className="setting-row setting-row-split">
+              <div>
+                <span className="setting-label">{t('settings.resolversEnable')}</span>
+                <p className="setting-hint">{t('settings.resolversHint')}</p>
               </div>
+              <button
+                type="button"
+                role="switch"
+                className={`toggle-pill${settings.thirdPartyResolversEnabled ? ' on' : ''}`}
+                aria-checked={settings.thirdPartyResolversEnabled}
+                onClick={() =>
+                  void onUpdateSettings(
+                    { thirdPartyResolversEnabled: !settings.thirdPartyResolversEnabled },
+                    true,
+                  )
+                }
+                data-testid="resolvers-master-toggle"
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
 
-              {pl.networkDomains.length > 0 && (
-                <div className="extension-row-sub">
-                  Domains: {pl.networkDomains.join(', ')}
-                </div>
-              )}
+            <div className="setting-row setting-row-split">
+              <div>
+                <span className="setting-label">{t('settings.resolversMembershipOnly')}</span>
+                <p className="setting-hint">{t('settings.resolversMembershipOnlyHint')}</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                className={`toggle-pill${settings.thirdPartyMembershipOnly ? ' on' : ''}`}
+                aria-checked={settings.thirdPartyMembershipOnly}
+                onClick={() =>
+                  void onUpdateSettings(
+                    { thirdPartyMembershipOnly: !settings.thirdPartyMembershipOnly },
+                    true,
+                  )
+                }
+                data-testid="resolvers-membership-toggle"
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
 
-              {pl.hasAuth && (
-                <div className="setting-inline" style={{ marginTop: 8 }}>
-                  <KeyRound size={14} strokeWidth={1.8} style={{ opacity: 0.7 }} />
-                  <input
-                    type="password"
-                    className="text-input"
-                    placeholder={
-                      pl.hasCredential
-                        ? '•••••••• (saved)'
-                        : t('settings.pluginCredentialPlaceholder')
-                    }
-                    value={pluginTokens[pl.id] ?? ''}
-                    onChange={(e) =>
-                      setPluginTokens((prev) => ({ ...prev, [pl.id]: e.target.value }))
-                    }
-                  />
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={!(pluginTokens[pl.id] ?? '').trim()}
-                    onClick={() => {
-                      const val = (pluginTokens[pl.id] ?? '').trim();
-                      if (!val) return;
-                      void onSetPluginCredential(pl.id, val).then((ok) => {
-                        if (ok !== false) {
-                          setPluginTokens((prev) => ({ ...prev, [pl.id]: '' }));
+            <div className="setting-row">
+              <span className="setting-label">{t('settings.resolverTestId')}</span>
+              <input
+                type="text"
+                className="text-input"
+                style={{ maxWidth: 220 }}
+                value={testSongId}
+                onChange={(e) => setTestSongId(e.target.value)}
+                placeholder="22676167"
+              />
+            </div>
+
+            <div className="resolver-grid">
+              {RESOLVER_KINDS.map((kind) => {
+                const cfg = getResolverConfig(kind);
+                const dirty = isResolverDirty(kind);
+                const testRes = testResults[kind];
+                return (
+                  <div key={kind} className="extension-card" data-testid={`resolver-card-${kind}`}>
+                    <div className="extension-card-head">
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <strong className="extension-card-title">{kind.toUpperCase()}</strong>
+                        {dirty && (
+                          <span className="ext-badge unsaved-badge">
+                            {t('settings.resolverUnsaved')}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        className={`toggle-pill${cfg.enabled ? ' on' : ''}`}
+                        aria-checked={cfg.enabled}
+                        aria-label={kind.toUpperCase()}
+                        onClick={() => void handleToggleResolver(kind)}
+                      >
+                        <span className="toggle-knob" />
+                      </button>
+                    </div>
+
+                    <label className="ext-field">
+                      <span>{t('settings.resolverEndpoint')}</span>
+                      <input
+                        type="url"
+                        className="text-input"
+                        placeholder={
+                          kind === 'meting'
+                            ? 'https://host/api.php'
+                            : kind === 'chksz'
+                              ? 'https://api.chksz.com'
+                              : 'https://host/match'
                         }
-                      });
-                    }}
-                  >
-                    {t('settings.pluginSaveToken')}
-                  </button>
-                  {pl.hasCredential && (
+                        value={cfg.endpoint}
+                        onChange={(e) => patchResolverDraft(kind, { endpoint: e.target.value })}
+                      />
+                    </label>
+
+                    <label className="ext-field">
+                      <span>{t('settings.resolverCredential')}</span>
+                      <input
+                        type="password"
+                        className="text-input"
+                        value={cfg.credential}
+                        onChange={(e) => patchResolverDraft(kind, { credential: e.target.value })}
+                      />
+                    </label>
+
+                    {kind === 'unm' && (
+                      <label className="ext-field">
+                        <span>{t('settings.resolverUnmServers')}</span>
+                        <input
+                          type="text"
+                          className="text-input"
+                          value={cfg.unmServers}
+                          onChange={(e) => patchResolverDraft(kind, { unmServers: e.target.value })}
+                        />
+                      </label>
+                    )}
+
+                    <div className="ext-card-actions">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => void handleSaveResolver(cfg)}
+                      >
+                        {t('settings.resolverSaveBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={testingKind === kind || !cfg.endpoint.trim()}
+                        onClick={() => void handleTestResolver(kind)}
+                      >
+                        <FlaskConical size={13} strokeWidth={1.9} />
+                        <span>{t('settings.resolverTestBtn')}</span>
+                      </button>
+                    </div>
+
+                    {testRes && (
+                      <div className={`resolver-test-box${testRes.ok ? ' ok' : ' fail'}`}>
+                        <div className="resolver-test-meta tabular">
+                          <span>{testRes.ok ? 'OK' : 'FAIL'}</span>
+                          {testRes.httpStatus && <span>HTTP {testRes.httpStatus}</span>}
+                          {testRes.contentType && <span>{testRes.contentType}</span>}
+                          <span>{testRes.elapsedMs}ms</span>
+                        </div>
+                        {testRes.url && <pre className="resolver-test-pre">{testRes.url}</pre>}
+                        {testRes.requestError && (
+                          <pre className="resolver-test-pre">{testRes.requestError}</pre>
+                        )}
+                        {testRes.responseBody && (
+                          <pre className="resolver-test-pre">{testRes.responseBody}</pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </details>
+
+        {/* Advanced 3: LX Music Custom Source Scripts */}
+        <details className="settings-advanced-group" data-testid="advanced-group-lx">
+          <summary className="settings-advanced-summary">
+            <ChevronRight size={15} strokeWidth={2.2} className="settings-advanced-chevron" />
+            <span className="settings-advanced-title">{t('settings.sectionLxSources')}</span>
+            <span className="ext-badge tabular">
+              {sources.healthySources}/{sources.totalScripts}
+            </span>
+          </summary>
+          <div className="settings-advanced-body">
+            <div className="settings-section-actions">
+              <input
+                ref={lxFileInputRef}
+                type="file"
+                accept=".js,text/javascript,application/javascript"
+                style={{ display: 'none' }}
+                onChange={(e) => void handleLxFileSelected(e)}
+              />
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={uploading}
+                onClick={() => lxFileInputRef.current?.click()}
+                data-testid="lx-import-btn"
+              >
+                <Upload size={14} strokeWidth={1.9} />
+                <span>{t('settings.lxImportBtn')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void onResyncSources()}
+              >
+                <RefreshCw size={14} strokeWidth={1.9} />
+                <span>{t('player.resync')}</span>
+              </button>
+            </div>
+
+            {sourceList.length === 0 ? (
+              <div className="extension-empty">{t('settings.lxEmpty')}</div>
+            ) : (
+              <div className="extension-list">
+                {sourceList.map((src) => (
+                  <div key={src.id} className="extension-row">
+                    <FileCode2 size={16} strokeWidth={1.8} style={{ flexShrink: 0, opacity: 0.7 }} />
+                    <div className="extension-row-main">
+                      <div className="extension-row-title">
+                        <span>{src.name}</span>
+                        {src.version && <span className="ext-badge">v{src.version}</span>}
+                        <span className="ext-badge">
+                          {src.origin === 'imported'
+                            ? t('settings.lxOriginImported')
+                            : t('settings.lxOriginSynced')}
+                        </span>
+                        <span className="ext-badge tabular">{Math.round(src.avgScore)} pts</span>
+                      </div>
+                      <div className="extension-row-sub">
+                        {src.declaredPlatforms.join(', ') || src.initError || src.syncRepo}
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      className="btn-secondary"
-                      onClick={() => void onSetPluginCredential(pl.id, null)}
+                      role="switch"
+                      className={`toggle-pill${src.enabled ? ' on' : ''}`}
+                      aria-checked={src.enabled}
+                      aria-label={src.name}
+                      onClick={() => void onToggleLxScript(src.id, !src.enabled)}
                     >
-                      {t('downloads.action.remove')}
+                      <span className="toggle-knob" />
                     </button>
-                  )}
-                </div>
-              )}
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => void onDeleteLxScript(src.id)}
+                      title={t('downloads.action.remove')}
+                      aria-label={t('downloads.action.remove')}
+                    >
+                      <Trash2 size={14} strokeWidth={1.8} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </details>
 
-              {diagPluginId === pl.id && (
-                <pre className="resolver-test-pre" style={{ marginTop: 8 }}>
-                  {diagLines.length > 0 ? diagLines.join('\n') : '(no logs yet)'}
-                </pre>
-              )}
+        {/* Advanced 4: Native .melox-plugin Isolated Sandbox Plugins */}
+        <details className="settings-advanced-group" data-testid="advanced-group-plugins">
+          <summary className="settings-advanced-summary">
+            <ChevronRight size={15} strokeWidth={2.2} className="settings-advanced-chevron" />
+            <span className="settings-advanced-title">{t('settings.sectionPlugins')}</span>
+            <span className="ext-badge tabular">{plugins.length}</span>
+          </summary>
+          <div className="settings-advanced-body">
+            <div className="settings-section-actions">
+              <input
+                ref={pluginFileInputRef}
+                type="file"
+                accept=".melox-plugin,.zip,application/zip"
+                style={{ display: 'none' }}
+                onChange={(e) => void handlePluginFileSelected(e)}
+              />
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={uploading}
+                onClick={() => pluginFileInputRef.current?.click()}
+                data-testid="plugin-install-btn"
+              >
+                <PackagePlus size={14} strokeWidth={1.9} />
+                <span>{t('settings.pluginInstallBtn')}</span>
+              </button>
             </div>
-          ))}
-        </div>
-      )}
 
-      <div className="settings-footer">
-        <div>
-          {t('settings.footerSources', {
-            ready: sources.healthySources,
-            total: sources.totalScripts,
-          })}
-        </div>
-        <div className="settings-footer-row">
-          <span>{t('settings.footerOpenApi', { url: openApiUrl })}</span>
-          {openApiToken && (
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ height: 28, padding: '0 10px', fontSize: 12 }}
-              onClick={() => void handleCopyToken()}
-              data-testid="copy-openapi-token"
-            >
-              {tokenCopied ? t('settings.tokenCopied') : t('settings.copyToken')}
-            </button>
-          )}
-        </div>
+            {plugins.length === 0 ? (
+              <div className="extension-empty">{t('settings.pluginEmpty')}</div>
+            ) : (
+              <div className="extension-list">
+                {plugins.map((pl) => (
+                  <div key={pl.id} className="extension-card">
+                    <div className="extension-card-head">
+                      <div>
+                        <strong className="extension-card-title">
+                          {pl.name} <span className="ext-badge">v{pl.version}</span>
+                          {pl.hasCredential && (
+                            <span className="ext-badge">
+                              {t('settings.pluginTokenSavedBadge')}
+                            </span>
+                          )}
+                          {pl.status === 'failed' && (
+                            <span className="ext-badge error-badge">
+                              {t('settings.pluginFailedBadge')}
+                            </span>
+                          )}
+                        </strong>
+                        <div className="extension-row-sub">
+                          {pl.id} · {pl.capabilities.join(', ')}
+                        </div>
+                      </div>
+                      <div className="ext-card-actions">
+                        <button
+                          type="button"
+                          role="switch"
+                          className={`toggle-pill${pl.enabled ? ' on' : ''}`}
+                          aria-checked={pl.enabled}
+                          aria-label={pl.name}
+                          onClick={() => void onTogglePlugin(pl.id, !pl.enabled)}
+                        >
+                          <span className="toggle-knob" />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => void handleOpenDiagnostics(pl.id)}
+                          title={t('settings.pluginDiagnostics')}
+                          aria-label={t('settings.pluginDiagnostics')}
+                        >
+                          <Terminal size={14} strokeWidth={1.8} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => void onUninstallPlugin(pl.id)}
+                          title={t('downloads.action.remove')}
+                          aria-label={t('downloads.action.remove')}
+                        >
+                          <Trash2 size={14} strokeWidth={1.8} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {pl.status === 'failed' && pl.error && (
+                      <div className="download-error-msg" style={{ whiteSpace: 'normal' }}>
+                        {pl.error}
+                      </div>
+                    )}
+
+                    {pl.networkDomains.length > 0 && (
+                      <div className="extension-row-sub">
+                        {t('settings.pluginDomains', {
+                          domains: pl.networkDomains.join(', '),
+                        })}
+                      </div>
+                    )}
+
+                    {pl.hasAuth && (
+                      <div className="setting-inline" style={{ marginTop: 8 }}>
+                        <KeyRound size={14} strokeWidth={1.8} style={{ opacity: 0.7 }} />
+                        <input
+                          type="password"
+                          className="text-input"
+                          placeholder={
+                            pl.hasCredential
+                              ? t('settings.pluginTokenSavedPlaceholder')
+                              : t('settings.pluginCredentialPlaceholder')
+                          }
+                          value={pluginTokens[pl.id] ?? ''}
+                          onChange={(e) =>
+                            setPluginTokens((prev) => ({ ...prev, [pl.id]: e.target.value }))
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={!(pluginTokens[pl.id] ?? '').trim()}
+                          onClick={() => {
+                            const val = (pluginTokens[pl.id] ?? '').trim();
+                            if (!val) return;
+                            void onSetPluginCredential(pl.id, val).then((ok) => {
+                              if (ok !== false) {
+                                setPluginTokens((prev) => ({ ...prev, [pl.id]: '' }));
+                              }
+                            });
+                          }}
+                        >
+                          {t('settings.pluginSaveToken')}
+                        </button>
+                        {pl.hasCredential && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => void onSetPluginCredential(pl.id, null)}
+                          >
+                            {t('downloads.action.remove')}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {diagPluginId === pl.id && (
+                      <pre className="resolver-test-pre" style={{ marginTop: 8 }}>
+                        {diagLines.length > 0 ? diagLines.join('\n') : t('settings.pluginNoLogs')}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </details>
+
+        {/* Advanced 5: Open API & Sync Status */}
+        <details className="settings-advanced-group" data-testid="advanced-group-openapi">
+          <summary className="settings-advanced-summary">
+            <ChevronRight size={15} strokeWidth={2.2} className="settings-advanced-chevron" />
+            <span className="settings-advanced-title">{t('settings.sectionOpenApi')}</span>
+          </summary>
+          <div className="settings-advanced-body">
+            <div className="settings-footer" style={{ marginTop: 0 }}>
+              <div>
+                {t('settings.footerSources', {
+                  ready: sources.healthySources,
+                  total: sources.totalScripts,
+                })}
+              </div>
+              <div className="settings-footer-row">
+                <span>{t('settings.footerOpenApi', { url: openApiUrl })}</span>
+                {openApiToken && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                    onClick={() => void handleCopyToken()}
+                    data-testid="copy-openapi-token"
+                  >
+                    {tokenCopied ? t('settings.tokenCopied') : t('settings.copyToken')}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
   );

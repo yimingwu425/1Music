@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional version label for DMG naming (e.g. v0.5.0)'
+        description: 'Optional version label for DMG naming (e.g. v0.5.1)'
         required: false
         default: ''
 
@@ -221,22 +221,27 @@ jobs:
       - name: Prepare bilingual release notes
         run: |
           cat > release-notes.md <<'EOF'
-          ## 1Music v0.5.0 — macOS Universal Binary & Native Google Sign-In for YouTube Music
+          ## 1Music v0.5.1 — Playback Reliability, Startup Hardening & Full-Stack Usability Overhaul
 
-          全面升级为 **macOS Universal 通用安装包**（Apple Silicon M1–M4 + Intel 一包通吃），并彻底移除繁琐的手动 Cookie 导入，支持 **YouTube Music 原生唤起 Google 登录窗口** 与 **网易云 / QQ 音乐纯扫码登录**。
+          聚焦「**真正每天可用**」的一次全栈稳定性大修：彻底解决 macOS `WKWebView` 播歌拒播/20 秒断流、二次启动超时崩溃、代理/TUN 误拦截、酷狗与 YouTube Music 搜索无结果、LX 沙箱栈溢出崩溃，并补齐播放队列、循环/随机模式与 macOS 原生文件夹选择等核心基础体验。
 
-          > Now shipped as a single **macOS Universal Binary DMG** (`arm64` + `x86_64`) with native **Sign in with Google** window for YouTube Music and clean QR-only login for NetEase Cloud Music & QQ Music — zero manual cookie pasting.
+          > Major usability and reliability overhaul focused on end-to-end daily playback: fixes macOS WKWebView audio MIME rejection & 20s stream cutoff, non-blocking startup, Clash/Surge/Tailscale proxy compatibility, Kugou & YouTube Music search, LX sandbox crash safety, plus Play Queue, PlayMode controls, and native macOS folder picker.
 
-          ### v0.5.0 核心升级 / Highlights
-          - **macOS Universal 通用版本（不分 Intel / Apple Silicon）**:
-            - `1Music.app` 主壳与内嵌 `1music-core` 核心均以 `lipo` 合并为原生 `arm64 + x86_64` Universal 通用二进制，所有 Mac 只需下载同一个 `1Music-*-macOS-universal.dmg`，体积仍严格控制在 **25 MB 以内**。
-          - **全新登录体验（全面去除 Cookie 手动登录）**:
-            - **YouTube Music (`ytm`)**：点击「使用 Google 账号登录」直接唤起原生安全隔离的 Google 登录窗口，登录后自动捕获会话并同步「我喜欢的音乐」与个人歌单。
-            - **网易云音乐 (`wy`)**：采用桌面端 EAPI 加密协议（`type=3`）纯二维码扫码登录。
-            - **QQ 音乐 (`tx`)**：支持 QQ 扫码 / 微信扫码一键切换登录。
-          - **双模式架构 / Dual Modes**:
-            - **本地模式（第三方音源 & 本地无损曲库）**：LX Music 脚本、Meting/CHKSZ/UNM HTTP 解析器、`.melox-plugin` 隔离沙箱插件 + 本地无损下载与离线曲库。
-            - **流媒体模式（官方账号直连）**：网易云音乐 / QQ 音乐 / YouTube Music 官方直连播放、歌单同步、每日推荐与官方榜单。
+          ### v0.5.1 核心修复与升级 / Highlights
+          - **播放与音频代理核心修复 / Playback & Stream Proxy**:
+            - 拆分无总超时的专用流媒体 `stream_client`（仅保留连接/读超时），彻底解决无损音频播放与大体积 FLAC 下载 20 秒断流。
+            - `/api/stream/{token}` 首块魔数嗅探自动改写合法 `audio/*` `Content-Type`（不再透传 `application/x-www-form-urlencoded` / `octet-stream`）、移除音频流 `nosniff` 并补齐 `HEAD` 与完整 Range CORS。
+            - 放行 Clash/Surge/Mihomo Fake-IP（`198.18.0.0/15`）、Tailscale/CGNAT（`100.64.0.0/10`）及系统代理。
+            - 移除前端 `<audio>` 的 Web Audio `createMediaElementSource` 劫持，彻底避免 macOS 休眠/切换蓝牙耳机后静默；修复 `ScrubBar` 拖动风暴与 `NotAllowedError` 状态假死。
+          - **冷启动与桌面体验 / Startup & macOS Desktop**:
+            - 解除冷启动同步加载 QuickJS 沙箱的阻塞（二次冷启降至 `< 0.1s`），核心异常时展示可见诊断页与 `core.log` 而非静默闪退。
+            - 优先固定本地端口 `18473` 保住 `localStorage` 主题与封面缓存；支持 macOS 顶栏窗口拖拽并避让红绿灯；新增 macOS 原生文件夹选择弹窗。
+          - **音源沙箱、搜索与三平台流媒体 / Sources, Search & Official Streaming**:
+            - LX 沙箱补 `window`、放行混淆脚本 `eval`/`Function`、降低 `SANDBOX_STACK_LIMIT` 至 `512 KiB`（配合 8 MiB Tokio 栈）修复混淆源栈溢出 `SIGABRT`；改为流式 4KB 探活、跨仓库去重与三档健康排序。
+            - 修复酷狗（v3 搜索）、YouTube Music（移除失效 `params`）搜索返回 0 条的问题，升级酷我封面为 HTTPS。
+            - QQ 音乐全量接入 `zzc_sign`、修复微信登录与「我喜欢」歌单并补 `C400` 兜底；网易云稳定 `deviceId` 与完整 Cookie；YouTube Music 补 `SAPISID*HASH`、WKWebView AAC 优先选流与 403 预检。
+          - **播放控制与设置减负 / Player Controls & Cleaner UX**:
+            - 在播放栏与全屏详情页补齐 **播放队列弹窗** 与 **顺序/单曲循环/随机播放** 切换；打通多源下载、HTTP Range 断点续传与下载完成后自动入库；设置页将高级/扩展配置收敛至折叠面板。
 
           ### 下载说明 / Downloads
           - **macOS Universal (Apple Silicon M1–M4 & Intel)**: `1Music-*-macOS-universal.dmg`

@@ -11,6 +11,7 @@ import { LiquidGlassSurface } from '../components/LiquidGlass';
 import { useSharedArtwork } from '../motion/sharedArtworkStore';
 
 interface RankingsViewProps {
+  accountsSig: string;
   liquidGlassEnabled: boolean;
   onOpenCollection: (collection: CollectionSummary, sharedKey: string) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
@@ -20,20 +21,22 @@ const STREAMING_FILTERS: Array<StreamingPlatform | 'all'> = ['all', 'wy', 'tx', 
 const cachedRankingsByPlatform = new Map<string, CollectionSummary[]>();
 
 export function RankingsView({
+  accountsSig,
   liquidGlassEnabled,
   onOpenCollection,
   t,
 }: RankingsViewProps) {
   const [platform, setPlatform] = useState<StreamingPlatform | 'all'>('all');
   const [reloadSeq, setReloadSeq] = useState(0);
-  const requestKey = `${platform}:${reloadSeq}`;
+  const cacheKey = `${platform}:${accountsSig}`;
+  const requestKey = `${cacheKey}:${reloadSeq}`;
   const [loaded, setLoaded] = useState<{
     key: string;
     rankings: CollectionSummary[];
     failed: boolean;
   } | null>(() => {
-    const cached = cachedRankingsByPlatform.get('all');
-    return cached ? { key: 'all:0', rankings: cached, failed: false } : null;
+    const cached = cachedRankingsByPlatform.get(`all:${accountsSig}`);
+    return cached ? { key: `all:${accountsSig}:0`, rankings: cached, failed: false } : null;
   });
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
 
@@ -43,22 +46,29 @@ export function RankingsView({
       .streamingRankings(platform)
       .then((res) => {
         if (!cancelled) {
-          cachedRankingsByPlatform.set(platform, res.rankings);
+          for (const key of Array.from(cachedRankingsByPlatform.keys())) {
+            if (!key.endsWith(`:${accountsSig}`)) {
+              cachedRankingsByPlatform.delete(key);
+            }
+          }
+          if (res.rankings.length > 0) {
+            cachedRankingsByPlatform.set(cacheKey, res.rankings);
+          }
           setLoaded({ key: requestKey, rankings: res.rankings, failed: false });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          const fallback = cachedRankingsByPlatform.get(platform) ?? null;
+          const fallback = cachedRankingsByPlatform.get(cacheKey) ?? null;
           setLoaded({ key: requestKey, rankings: fallback ?? [], failed: !fallback });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [platform, requestKey]);
+  }, [platform, accountsSig, cacheKey, requestKey]);
 
-  const cachedForPlatform = cachedRankingsByPlatform.get(platform) ?? null;
+  const cachedForPlatform = cachedRankingsByPlatform.get(cacheKey) ?? null;
   const rankings = loaded?.key === requestKey ? loaded.rankings : cachedForPlatform ?? [];
   const loading = loaded?.key !== requestKey && rankings.length === 0;
   const failed = loaded?.key === requestKey ? loaded.failed : false;

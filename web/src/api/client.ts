@@ -269,6 +269,21 @@ export type ServerEvent =
   | { type: 'plugins_updated' }
   | { type: 'accounts_updated' };
 
+export interface PlayerQueueSnapshot {
+  queue: Track[];
+  queueIndex: number;
+  playMode: PlayMode;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     ...init,
@@ -288,7 +303,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // keep raw text fallback
     }
-    throw new Error(message || `HTTP ${resp.status}`);
+    throw new ApiError(message || `HTTP ${resp.status}`, resp.status);
   }
   if (resp.status === 204) {
     return undefined as T;
@@ -348,15 +363,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action, ...extra }),
     }),
+  getPlayerQueue: () => jsonFetch<PlayerQueueSnapshot>('/api/player/queue'),
   reportProgress: (progress: number, duration?: number) =>
     jsonFetch<void>('/api/player/progress', {
       method: 'POST',
       body: JSON.stringify({ progress, duration }),
     }),
-  reportDecodeError: (detail: string) =>
+  reportDecodeError: (detail: string, streamUrl?: string | null) =>
     jsonFetch<PlayerSnapshot>('/api/player/decode-error', {
       method: 'POST',
-      body: JSON.stringify({ detail }),
+      body: JSON.stringify(streamUrl ? { detail, streamUrl } : { detail }),
     }),
   listSources: () =>
     jsonFetch<{ snapshot: SourceSyncSnapshot; sources: SourceScriptSummary[] }>('/api/sources'),
@@ -458,6 +474,14 @@ export const api = {
     jsonFetch<GoogleLoginPollResult>(
       `/api/streaming/oauth/poll/${encodeURIComponent(sessionId)}`,
     ),
+  cancelStreamingOAuth: () =>
+    jsonFetch<{ ok?: boolean }>('/api/streaming/oauth/cancel', {
+      method: 'POST',
+    }),
+  pickDesktopFolder: () =>
+    jsonFetch<{ path: string | null }>('/api/desktop/pick-folder', {
+      method: 'POST',
+    }),
   logoutStreamingAccount: (platform: StreamingPlatform) =>
     jsonFetch<{ ok: boolean; accounts: StreamingAccountStatus[] }>(
       `/api/streaming/accounts/${encodeURIComponent(platform)}`,

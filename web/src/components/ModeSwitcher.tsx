@@ -39,6 +39,7 @@ export function ModeSwitcher({
         aria-selected={mode === 'local'}
         className={`mode-switcher-btn${mode === 'local' ? ' active' : ''}`}
         onClick={() => onChange('local')}
+        title={t('mode.local')}
         data-testid="mode-local-btn"
       >
         <HardDrive size={13} strokeWidth={2} />
@@ -50,6 +51,7 @@ export function ModeSwitcher({
         aria-selected={mode === 'streaming'}
         className={`mode-switcher-btn${mode === 'streaming' ? ' active' : ''}`}
         onClick={() => onChange('streaming')}
+        title={t('mode.streaming')}
         data-testid="mode-streaming-btn"
       >
         <Disc3 size={13} strokeWidth={2} />

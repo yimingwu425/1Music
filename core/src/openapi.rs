@@ -262,8 +262,16 @@ mod tests {
             proxy.clone(),
             tx.clone(),
         );
-        let downloads =
-            DownloadManager::new(client.clone(), storage.clone(), sources.clone(), tx.clone());
+        let downloads = DownloadManager::new(
+            client.clone(),
+            storage.clone(),
+            sources.clone(),
+            resolvers.clone(),
+            plugins.clone(),
+            streaming.clone(),
+            local_library.clone(),
+            tx.clone(),
+        );
 
         let state = AppState {
             client,

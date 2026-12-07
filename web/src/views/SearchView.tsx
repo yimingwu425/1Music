@@ -241,7 +241,14 @@ export function SearchView({
           <h2 className="empty-stage-title">{t('search.empty')}</h2>
         </div>
       ) : (
-        <div className="track-list" role="list">
+        <>
+          {loading && (
+            <div className="search-reloading-bar" role="status" aria-live="polite" data-testid="search-reloading">
+              <Loader2 size={14} strokeWidth={2} className="spin-icon" />
+              <span>{t('search.searching')}</span>
+            </div>
+          )}
+          <div className={`track-list${loading ? ' is-loading' : ''}`} role="list">
           {results.map((track) => {
             const isSelected = selectedIds.has(track.id);
             const isSaved = savedIds.has(track.id);
@@ -345,7 +352,8 @@ export function SearchView({
               </div>
             );
           })}
-        </div>
+          </div>
+        </>
       )}
     </section>
   );

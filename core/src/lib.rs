@@ -66,13 +66,20 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
         .build()
         .map_err(|e| format!("build http client: {e}"))?;
 
+    let stream_client = Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(8)
+        .build()
+        .map_err(|e| format!("build stream http client: {e}"))?;
+
     let (events_tx, _) = broadcast::channel(256);
     let sources = SourceManager::new(client.clone(), storage.clone(), events_tx.clone());
     let resolvers = ResolverManager::new(storage.clone(), events_tx.clone());
     let plugins = PluginManager::new(storage.clone(), events_tx.clone());
     let local_library = LocalLibrary::new(storage.clone());
     let streaming = StreamingManager::new(client.clone(), storage.clone(), events_tx.clone());
-    let proxy = StreamProxy::new(client.clone());
+    let proxy = StreamProxy::new(stream_client.clone());
     let player = PlayerManager::new(
         client.clone(),
         storage.clone(),
@@ -85,14 +92,15 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
         events_tx.clone(),
     );
     let downloads = DownloadManager::new(
-        client.clone(),
+        stream_client,
         storage.clone(),
         sources.clone(),
+        resolvers.clone(),
+        plugins.clone(),
+        streaming.clone(),
+        local_library.clone(),
         events_tx.clone(),
     );
-
-    // Load cached source sandboxes immediately (before network sync)
-    sources.load_cached_sandboxes().await;
 
     // Bind optional LX-compatible Open API strictly on 127.0.0.1:<openapi_port>
     let mut openapi_addr_str: Option<String> = None;
@@ -132,20 +140,20 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
         openapi_token: cfg.openapi_token.clone(),
     };
 
-    let token_file = cfg.data_dir.join("openapi.token");
-    if let Some(ref token) = cfg.openapi_token {
-        if let Err(e) = write_secret_file(&token_file, token) {
-            tracing::warn!(
-                path = %token_file.display(),
-                error = %e,
-                "failed writing openapi.token file"
-            );
-        }
-    } else {
-        let _ = std::fs::remove_file(&token_file);
-    }
-
     if let Some(listener) = openapi_listener {
+        let token_file = cfg.data_dir.join("openapi.token");
+        if let Some(ref token) = cfg.openapi_token {
+            if let Err(e) = write_secret_file(&token_file, token) {
+                tracing::warn!(
+                    path = %token_file.display(),
+                    error = %e,
+                    "failed writing openapi.token file"
+                );
+            }
+        } else {
+            let _ = std::fs::remove_file(&token_file);
+        }
+
         let openapi_sec = OpenApiSecurity {
             token: cfg.openapi_token.clone(),
             allowed_origins: Arc::new(cfg.openapi_allowed_origins.clone()),
@@ -164,14 +172,6 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
             if let Err(e) = axum::serve(listener, openapi_router).await {
                 tracing::warn!(error = %e, "Open API server exited");
             }
-        });
-    }
-
-    // Trigger non-blocking 3-repo GitHub auto-sync + lazy health probe on startup
-    if cfg.auto_sync {
-        let sources_bg = sources.clone();
-        tokio::spawn(async move {
-            sources_bg.sync_and_probe(false).await;
         });
     }
 
@@ -200,7 +200,21 @@ pub async fn run_server(cfg: CoreConfig) -> Result<(), String> {
 
     // Handshake line consumed by Tauri desktop shell
     println!("READY {base_url}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     tracing::info!(base_url = %base_url, "1music-core listening");
+
+    // Load cached source sandboxes and trigger optional auto-sync asynchronously
+    // after ready_file & READY handshake so cold startup is never blocked.
+    {
+        let sources_bg = sources.clone();
+        let auto_sync = cfg.auto_sync;
+        tokio::spawn(async move {
+            sources_bg.load_cached_sandboxes().await;
+            if auto_sync {
+                sources_bg.sync_and_probe(false).await;
+            }
+        });
+    }
 
     let router = build_router(state, cfg.web_dist);
     axum::serve(listener, router)

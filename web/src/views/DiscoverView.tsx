@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Disc3, Loader2, Music, Sparkles, TrendingUp } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Disc3, Loader2, Music, Package, Sparkles, TrendingUp } from 'lucide-react';
 import {
   api,
   safeRemoteImageUrl,
@@ -13,6 +13,7 @@ import { useSharedArtwork } from '../motion/sharedArtworkStore';
 
 interface DiscoverViewProps {
   language: Language;
+  accountsSig: string;
   liquidGlassEnabled: boolean;
   onOpenCollection: (collection: CollectionSummary, sharedKey: string) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
@@ -32,24 +33,36 @@ function formatPlayCount(count: number | null | undefined, language: Language): 
   return String(count);
 }
 
+function feedHasItems(feed: DiscoverFeed | null | undefined): boolean {
+  if (!feed) return false;
+  return (
+    feed.featured.length > 0 ||
+    feed.playlists.length > 0 ||
+    feed.rankings.length > 0 ||
+    (feed.pluginCollections?.length ?? 0) > 0
+  );
+}
+
 const cachedDiscoverByPlatform = new Map<string, DiscoverFeed>();
 
 export function DiscoverView({
   language,
+  accountsSig,
   liquidGlassEnabled,
   onOpenCollection,
   t,
 }: DiscoverViewProps) {
   const [platform, setPlatform] = useState<StreamingPlatform | 'all'>('all');
   const [reloadSeq, setReloadSeq] = useState(0);
-  const requestKey = `${platform}:${reloadSeq}`;
+  const cacheKey = `${platform}:${accountsSig}`;
+  const requestKey = `${cacheKey}:${reloadSeq}`;
   const [loaded, setLoaded] = useState<{
     key: string;
     feed: DiscoverFeed | null;
     failed: boolean;
   } | null>(() => {
-    const cached = cachedDiscoverByPlatform.get('all');
-    return cached ? { key: 'all:0', feed: cached, failed: false } : null;
+    const cached = cachedDiscoverByPlatform.get(`all:${accountsSig}`);
+    return cached ? { key: `all:${accountsSig}:0`, feed: cached, failed: false } : null;
   });
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
 
@@ -59,28 +72,41 @@ export function DiscoverView({
       .streamingDiscover(platform)
       .then((data) => {
         if (!cancelled) {
-          cachedDiscoverByPlatform.set(platform, data);
+          for (const key of Array.from(cachedDiscoverByPlatform.keys())) {
+            if (!key.endsWith(`:${accountsSig}`)) {
+              cachedDiscoverByPlatform.delete(key);
+            }
+          }
+          if (feedHasItems(data)) {
+            cachedDiscoverByPlatform.set(cacheKey, data);
+          }
           setLoaded({ key: requestKey, feed: data, failed: false });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          const fallback = cachedDiscoverByPlatform.get(platform) ?? null;
+          const fallback = cachedDiscoverByPlatform.get(cacheKey) ?? null;
           setLoaded({ key: requestKey, feed: fallback, failed: !fallback });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [platform, requestKey]);
+  }, [platform, accountsSig, cacheKey, requestKey]);
 
-  const cachedForPlatform = cachedDiscoverByPlatform.get(platform) ?? null;
+  const cachedForPlatform = cachedDiscoverByPlatform.get(cacheKey) ?? null;
   const feed = loaded?.key === requestKey ? loaded.feed : cachedForPlatform;
   const loading = loaded?.key !== requestKey && !feed;
   const failed = loaded?.key === requestKey ? loaded.failed : false;
-  const hasAnyItems = Boolean(
-    feed && (feed.featured.length > 0 || feed.playlists.length > 0 || feed.rankings.length > 0),
-  );
+  const hasAnyItems = feedHasItems(feed);
+
+  const dedupedPlaylists = useMemo(() => {
+    if (!feed) return [];
+    const featuredKeys = new Set(feed.featured.map((item) => `${item.source}:${item.id}`));
+    return feed.playlists.filter((item) => !featuredKeys.has(`${item.source}:${item.id}`));
+  }, [feed]);
+
+  const pluginCollections = feed?.pluginCollections ?? [];
 
   const renderCard = (item: CollectionSummary, scopePrefix: string) => {
     const sharedKey = `${scopePrefix}-${item.source}-${item.id}`;
@@ -240,14 +266,14 @@ export function DiscoverView({
             </div>
           )}
 
-          {feed && feed.playlists.length > 0 && (
+          {dedupedPlaylists.length > 0 && (
             <div className="discover-block">
               <div className="discover-section-head">
                 <Disc3 size={16} strokeWidth={1.9} />
                 <h2>{t('discover.hotPlaylists')}</h2>
               </div>
               <div className="collection-grid">
-                {feed.playlists.map((item) => renderCard(item, 'discover-playlist'))}
+                {dedupedPlaylists.map((item) => renderCard(item, 'discover-playlist'))}
               </div>
             </div>
           )}
@@ -260,6 +286,18 @@ export function DiscoverView({
               </div>
               <div className="collection-grid">
                 {feed.rankings.slice(0, 8).map((item) => renderCard(item, 'discover-chart'))}
+              </div>
+            </div>
+          )}
+
+          {pluginCollections.length > 0 && (
+            <div className="discover-block" data-testid="discover-plugin-shelf">
+              <div className="discover-section-head">
+                <Package size={16} strokeWidth={1.9} />
+                <h2>{t('discover.pluginShelf')}</h2>
+              </div>
+              <div className="collection-grid">
+                {pluginCollections.map((item) => renderCard(item, 'discover-plugin'))}
               </div>
             </div>
           )}

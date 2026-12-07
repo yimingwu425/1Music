@@ -43,6 +43,7 @@
   --control-border: rgb(15 23 42 / 0.20);
   --line: rgb(30 64 175 / 0.075);
   --line-strong: rgb(30 64 175 / 0.18);
+  --border: var(--line-strong);
 
   --text: #0f172a;
   --muted: #525f73;
@@ -140,6 +141,7 @@
   --control-border: rgb(226 234 248 / 0.30);
   --line: rgb(255 255 255 / 0.10);
   --line-strong: rgb(255 255 255 / 0.24);
+  --border: var(--line-strong);
 
   --text: #f5f7fb;
   --muted: rgb(226 234 248 / 0.70);
@@ -221,6 +223,7 @@
     --control-border: rgb(226 234 248 / 0.30);
     --line: rgb(255 255 255 / 0.10);
     --line-strong: rgb(255 255 255 / 0.24);
+    --border: var(--line-strong);
     --text: #f5f7fb;
     --muted: rgb(226 234 248 / 0.70);
     --muted-quiet: rgb(226 234 248 / 0.60);

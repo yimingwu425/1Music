@@ -220,6 +220,7 @@ impl Storage {
 
         let download_dir = get_str("download_dir")
             .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s))
             .unwrap_or_else(|| self.default_download_dir.to_string_lossy().to_string());
 
         let language = match get_str("language").as_deref() {
@@ -280,9 +281,9 @@ impl Storage {
                 Ok(())
             };
             if let Some(dir) = patch.download_dir {
-                let trimmed = dir.trim();
-                if !trimmed.is_empty() {
-                    put("download_dir", trimmed)?;
+                let expanded = expand_tilde(&dir);
+                if !expanded.is_empty() {
+                    put("download_dir", &expanded)?;
                 }
             }
             if let Some(lang) = patch.language {
@@ -1061,10 +1062,80 @@ impl Storage {
     }
 }
 
+/// Expand leading `~` or `~/` using the `HOME` (or Windows `USERPROFILE`) environment variable.
+pub fn expand_tilde(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            let home = home.trim_end_matches(['/', '\\']);
+            if !home.is_empty() {
+                if trimmed == "~" {
+                    return home.to_string();
+                }
+                let rest = &trimmed[2..];
+                return PathBuf::from(home).join(rest).to_string_lossy().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{Quality, QualityInfo};
+
+    #[test]
+    fn expands_tilde_in_settings_download_dir() {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default();
+        let home_clean = home.trim_end_matches(['/', '\\']);
+        assert!(
+            !home_clean.is_empty(),
+            "HOME env var must be set in test env"
+        );
+
+        assert_eq!(expand_tilde("~"), home_clean);
+        assert_eq!(
+            expand_tilde("~/Music/1Music"),
+            PathBuf::from(home_clean)
+                .join("Music/1Music")
+                .to_string_lossy()
+        );
+        assert_eq!(expand_tilde("~other/Music"), "~other/Music");
+        assert_eq!(expand_tilde("/tmp/plain"), "/tmp/plain");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tilde.db");
+        let store = Storage::open(&db, dir.path().join("dl")).unwrap();
+        let updated = store
+            .update_settings(AppSettingsPatch {
+                download_dir: Some("~/Downloads/1MusicTest".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let expected = PathBuf::from(home_clean)
+            .join("Downloads/1MusicTest")
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(updated.download_dir, expected);
+        assert_eq!(store.get_settings().download_dir, expected);
+
+        // Also verify pre-existing raw `~/...` row in SQLite is expanded on read
+        {
+            let conn = store.conn.lock_or_recover();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('download_dir', '~/RawTilde')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store.get_settings().download_dir,
+            PathBuf::from(home_clean).join("RawTilde").to_string_lossy()
+        );
+    }
 
     #[test]
     fn settings_and_saved_persist_across_reopen() {

@@ -3,14 +3,14 @@ pub mod proxy;
 use crate::local_library::LocalLibrary;
 use crate::models::{
     AppMode, AttemptTrace, FailureCode, LyricBundle, Platform, PlayMode, PlayStatus,
-    PlaybackFailure, PlayerSnapshot, Quality, ServerEvent, Track,
+    PlaybackFailure, PlayerSnapshot, Quality, ServerEvent, StreamingPlatform, Track,
 };
 use crate::platforms;
 use crate::player::proxy::StreamProxy;
 use crate::plugins::PluginManager;
 use crate::resolvers::ResolverManager;
 use crate::sources::SourceManager;
-use crate::storage::Storage;
+use crate::storage::{expand_tilde, Storage};
 use crate::streaming::StreamingManager;
 use crate::sync_util::RwLockExt;
 use reqwest::Client;
@@ -20,6 +20,18 @@ use std::sync::{
     Arc, RwLock,
 };
 use tokio::sync::broadcast;
+
+pub(crate) fn default_platform_referer(platform: Platform) -> Option<&'static str> {
+    match platform {
+        Platform::Wy => Some("https://music.163.com/"),
+        Platform::Tx => Some("https://y.qq.com/"),
+        Platform::Kw => Some("https://www.kuwo.cn/"),
+        Platform::Kg => Some("https://www.kugou.com/"),
+        Platform::Mg => Some("https://music.migu.cn/"),
+        Platform::Ytm => Some("https://music.youtube.com/"),
+        Platform::Local | Platform::Plugin => None,
+    }
+}
 
 pub struct PlayerManager {
     client: Client,
@@ -69,6 +81,12 @@ impl PlayerManager {
         self.state.read_or_recover().clone()
     }
 
+    pub fn queue_snapshot(&self) -> (Vec<Track>, usize, PlayMode) {
+        let queue = self.queue.read_or_recover().clone();
+        let st = self.state.read_or_recover();
+        (queue, st.queue_index, st.play_mode)
+    }
+
     fn broadcast_state(&self) {
         let snap = self.snapshot();
         let _ = self.events.send(ServerEvent::Player(snap));
@@ -90,6 +108,17 @@ impl PlayerManager {
         queue: Option<Vec<Track>>,
         preferred_quality: Option<Quality>,
     ) -> PlayerSnapshot {
+        self.play_track_at_index(track, queue, preferred_quality, None)
+            .await
+    }
+
+    async fn play_track_at_index(
+        self: &Arc<Self>,
+        track: Track,
+        queue: Option<Vec<Track>>,
+        preferred_quality: Option<Quality>,
+        explicit_index: Option<usize>,
+    ) -> PlayerSnapshot {
         let seq = self.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
         tracing::info!(
             seq,
@@ -99,14 +128,37 @@ impl PlayerManager {
             "starting playback resolution"
         );
 
-        if let Some(q) = queue {
+        let queue_replaced = if let Some(q) = queue {
             if !q.is_empty() {
                 *self.queue.write_or_recover() = q;
+                true
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
+        let current_queue_index = self.state.read_or_recover().queue_index;
         let (queue_index, queue_len) = {
             let mut q = self.queue.write_or_recover();
-            if let Some(pos) = q.iter().position(|t| t.id == track.id) {
+            if !queue_replaced {
+                if let Some(idx) =
+                    explicit_index.filter(|&i| q.get(i).map(|t| t.id == track.id).unwrap_or(false))
+                {
+                    (idx, q.len())
+                } else if q
+                    .get(current_queue_index)
+                    .map(|t| t.id == track.id)
+                    .unwrap_or(false)
+                {
+                    (current_queue_index, q.len())
+                } else if let Some(pos) = q.iter().position(|t| t.id == track.id) {
+                    (pos, q.len())
+                } else {
+                    q.push(track.clone());
+                    (q.len() - 1, q.len())
+                }
+            } else if let Some(pos) = q.iter().position(|t| t.id == track.id) {
                 (pos, q.len())
             } else {
                 q.push(track.clone());
@@ -174,7 +226,7 @@ impl PlayerManager {
 
         let settings = self.storage.get_settings();
         let quality = preferred_quality.unwrap_or(settings.play_quality);
-        let download_root = PathBuf::from(&settings.download_dir);
+        let download_root = PathBuf::from(expand_tilde(&settings.download_dir));
 
         // Stage 0a: Platform::Local is strictly terminal — never trusts client paths and never leaks online
         if track.source == Platform::Local {
@@ -356,7 +408,7 @@ impl PlayerManager {
                     let token = self.proxy.register_with_headers(
                         audio.url,
                         audio.content_type,
-                        None,
+                        default_platform_referer(track.source).map(str::to_string),
                         audio.headers,
                         true,
                     );
@@ -415,6 +467,43 @@ impl PlayerManager {
             }
         }
 
+        // Stage 1c: In Streaming Mode, reject local-mode-only platforms explicitly instead of leaking to LX
+        if settings.app_mode == AppMode::Streaming
+            && matches!(track.source, Platform::Kw | Platform::Kg | Platform::Mg)
+        {
+            if self.play_seq.load(Ordering::SeqCst) != seq {
+                return self.snapshot();
+            }
+            {
+                let mut st = self.state.write_or_recover();
+                st.status = PlayStatus::Failed;
+                st.resolving_source = None;
+                st.stream_url = None;
+                st.failure = Some(PlaybackFailure {
+                    code: FailureCode::AllSourcesFailed,
+                    summary: format!(
+                        "当前处于官方流媒体模式，{} 曲目仅支持在本地/第三方音源模式下播放，请切换模式后重试",
+                        track.source.as_str().to_uppercase()
+                    ),
+                    summary_en: format!(
+                        "Streaming Mode is active; {} tracks belong to Local/Third-Party Source Mode. Switch to Local Mode to play this track.",
+                        track.source.as_str().to_uppercase()
+                    ),
+                    attempts: vec![AttemptTrace {
+                        source_name: "mode-guard".into(),
+                        platform: track.source,
+                        quality,
+                        failure_kind: FailureCode::AllSourcesFailed,
+                        http_status: None,
+                        detail: "local-mode track cannot play via LX scripts while Streaming Mode is active".into(),
+                    }],
+                    actions: vec!["retry".into()],
+                });
+            }
+            self.broadcast_state();
+            return self.snapshot();
+        }
+
         // Stage 2 (Local / Third-Party Source Mode): MeloX third-party fallback chain (runs BEFORE LX unless membership_only is enabled)
         if !settings.third_party_membership_only {
             if let Some(snap) = self.try_third_party_resolvers(&track, quality, seq).await {
@@ -445,7 +534,10 @@ impl PlayerManager {
                     quality = audio.quality.as_str(),
                     "playback ready"
                 );
-                let token = self.proxy.register(audio.url, audio.content_type, None);
+                let referer = default_platform_referer(audio.matched_track.source)
+                    .or_else(|| default_platform_referer(track.source))
+                    .map(str::to_string);
+                let token = self.proxy.register(audio.url, audio.content_type, referer);
                 let mut st = self.state.write_or_recover();
                 st.status = PlayStatus::Playing;
                 st.resolving_source = None;
@@ -457,7 +549,7 @@ impl PlayerManager {
                     st.duration = audio.matched_track.duration_secs;
                 }
             }
-            Err(failure) => {
+            Err(mut failure) => {
                 // When third_party_membership_only is enabled, fall back to third-party resolvers
                 // only when primary LX scripts failed (e.g., VIP/trial/unavailable).
                 if settings.third_party_membership_only {
@@ -465,6 +557,73 @@ impl PlayerManager {
                         return snap;
                     }
                 }
+
+                // In Local Mode, if LX & third-party sources failed and the user has a logged-in
+                // official account for NetEase or QQ Music, try official direct streaming as fallback.
+                if settings.app_mode == AppMode::Local {
+                    let streaming_plat = match track.source {
+                        Platform::Wy => Some(StreamingPlatform::Wy),
+                        Platform::Tx => Some(StreamingPlatform::Tx),
+                        _ => None,
+                    };
+                    if let Some(sp) = streaming_plat {
+                        if self.streaming.has_logged_in_account(sp) {
+                            let label = match sp {
+                                StreamingPlatform::Wy => "网易云音乐官方直连",
+                                StreamingPlatform::Tx => "QQ 音乐官方直连",
+                                StreamingPlatform::Ytm => "YouTube Music 官方直连",
+                            };
+                            self.update_resolving_label(seq, label);
+                            match self
+                                .streaming
+                                .resolve_official_playback(&track, quality)
+                                .await
+                            {
+                                Ok(audio) => {
+                                    if self.play_seq.load(Ordering::SeqCst) != seq {
+                                        return self.snapshot();
+                                    }
+                                    let token = self.proxy.register_with_headers(
+                                        audio.url,
+                                        audio.content_type,
+                                        default_platform_referer(track.source).map(str::to_string),
+                                        audio.headers,
+                                        true,
+                                    );
+                                    {
+                                        let mut st = self.state.write_or_recover();
+                                        st.status = PlayStatus::Playing;
+                                        st.resolving_source = None;
+                                        st.resolved_source_name = Some(audio.source_label);
+                                        st.resolved_quality = Some(audio.quality);
+                                        st.stream_url = Some(format!("/api/stream/{token}"));
+                                        st.failure = None;
+                                    }
+                                    self.broadcast_state();
+                                    return self.snapshot();
+                                }
+                                Err(err) => {
+                                    if self.play_seq.load(Ordering::SeqCst) != seq {
+                                        return self.snapshot();
+                                    }
+                                    failure.attempts.push(AttemptTrace {
+                                        source_name: label.into(),
+                                        platform: track.source,
+                                        quality,
+                                        failure_kind: FailureCode::AllSourcesFailed,
+                                        http_status: None,
+                                        detail: err,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if self.play_seq.load(Ordering::SeqCst) != seq {
+                    return self.snapshot();
+                }
+
                 tracing::warn!(
                     seq,
                     track_id = %track.id,
@@ -484,24 +643,42 @@ impl PlayerManager {
     }
 
     pub async fn retry_current(self: &Arc<Self>) -> PlayerSnapshot {
-        let track = self.state.read_or_recover().track.clone();
+        let (track, idx) = {
+            let st = self.state.read_or_recover();
+            (st.track.clone(), st.queue_index)
+        };
         if let Some(t) = track {
-            self.play_track(t, None, None).await
+            self.play_track_at_index(t, None, None, Some(idx)).await
         } else {
             self.snapshot()
         }
     }
 
     pub async fn switch_quality(self: &Arc<Self>, quality: Quality) -> PlayerSnapshot {
-        let track = self.state.read_or_recover().track.clone();
+        let (track, idx) = {
+            let st = self.state.read_or_recover();
+            (st.track.clone(), st.queue_index)
+        };
         if let Some(t) = track {
-            self.play_track(t, None, Some(quality)).await
+            self.play_track_at_index(t, None, Some(quality), Some(idx))
+                .await
         } else {
             self.snapshot()
         }
     }
 
     pub async fn skip_next(self: &Arc<Self>) -> PlayerSnapshot {
+        {
+            let mut st = self.state.write_or_recover();
+            if st.play_mode == PlayMode::SingleLoop && st.stream_url.is_some() {
+                st.progress = 0.0;
+                st.status = PlayStatus::Playing;
+                let snap = st.clone();
+                drop(st);
+                self.broadcast_state();
+                return snap;
+            }
+        }
         let next_track = {
             let q = self.queue.read_or_recover();
             if q.is_empty() {
@@ -520,10 +697,10 @@ impl PlayerManager {
                 }
                 _ => (st.queue_index + 1) % q.len(),
             };
-            q.get(idx).cloned()
+            q.get(idx).cloned().map(|t| (t, idx))
         };
-        if let Some(track) = next_track {
-            self.play_track(track, None, None).await
+        if let Some((track, idx)) = next_track {
+            self.play_track_at_index(track, None, None, Some(idx)).await
         } else {
             self.snapshot()
         }
@@ -541,10 +718,10 @@ impl PlayerManager {
             } else {
                 st.queue_index - 1
             };
-            q.get(idx).cloned()
+            q.get(idx).cloned().map(|t| (t, idx))
         };
-        if let Some(track) = prev_track {
-            self.play_track(track, None, None).await
+        if let Some((track, idx)) = prev_track {
+            self.play_track_at_index(track, None, None, Some(idx)).await
         } else {
             self.snapshot()
         }
@@ -607,9 +784,24 @@ impl PlayerManager {
         }
     }
 
-    pub fn report_decode_error(&self, detail: String) -> PlayerSnapshot {
+    pub fn report_decode_error(
+        &self,
+        detail: String,
+        expected_stream_url: Option<&str>,
+    ) -> PlayerSnapshot {
         {
             let mut st = self.state.write_or_recover();
+            if let Some(expected) = expected_stream_url.map(str::trim).filter(|s| !s.is_empty()) {
+                if st.stream_url.as_deref() != Some(expected) {
+                    tracing::debug!(
+                        expected_stream_url = expected,
+                        current_stream_url = ?st.stream_url,
+                        "ignoring stale audio decode error from previous track"
+                    );
+                    return st.clone();
+                }
+            }
+
             let source_name = st
                 .resolved_source_name
                 .clone()
@@ -630,6 +822,7 @@ impl PlayerManager {
             );
 
             st.status = PlayStatus::Failed;
+            st.stream_url = None;
             st.failure = Some(PlaybackFailure {
                 code: FailureCode::StreamDecodeError,
                 summary: format!("音频解码失败：{detail}"),
@@ -655,6 +848,7 @@ impl PlayerManager {
         quality: Quality,
         seq: u64,
     ) -> Option<PlayerSnapshot> {
+        let referer = default_platform_referer(track.source).map(str::to_string);
         let notify_resolver = self.clone();
         if let Some(tp) = self
             .resolvers
@@ -669,7 +863,7 @@ impl PlayerManager {
             let token = self.proxy.register_with_headers(
                 tp.url,
                 None,
-                None,
+                referer.clone(),
                 std::collections::HashMap::new(),
                 true,
             );
@@ -699,7 +893,7 @@ impl PlayerManager {
             }
             let token = self
                 .proxy
-                .register_with_headers(pfb.url, None, None, pfb.headers, true);
+                .register_with_headers(pfb.url, None, referer, pfb.headers, true);
             {
                 let mut st = self.state.write_or_recover();
                 st.status = PlayStatus::Playing;
@@ -714,5 +908,125 @@ impl PlayerManager {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::AppSettingsPatch;
+
+    fn make_track(id: &str, source: Platform) -> Track {
+        Track {
+            id: id.to_string(),
+            source,
+            songmid: id.to_string(),
+            name: format!("Track {id}"),
+            singer: "Artist".into(),
+            album_name: String::new(),
+            album_id: String::new(),
+            interval: "03:00".into(),
+            duration_secs: 180.0,
+            pic_url: None,
+            qualities: Vec::new(),
+            hash: None,
+            copyright_id: None,
+            str_media_mid: None,
+            song_id: None,
+            lrc_url: None,
+            local_path: None,
+            plugin_id: None,
+        }
+    }
+
+    fn make_player() -> (Arc<PlayerManager>, Arc<Storage>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            Arc::new(Storage::open(&dir.path().join("1music.db"), dir.path().join("dl")).unwrap());
+        let client = Client::new();
+        let (tx, _rx) = broadcast::channel(64);
+        let sources = SourceManager::new(client.clone(), storage.clone(), tx.clone());
+        let resolvers = ResolverManager::new(storage.clone(), tx.clone());
+        let plugins = PluginManager::new(storage.clone(), tx.clone());
+        let local_library = LocalLibrary::new(storage.clone());
+        let streaming = StreamingManager::new(client.clone(), storage.clone(), tx.clone());
+        let proxy = StreamProxy::new(client.clone());
+        let player = PlayerManager::new(
+            client,
+            storage.clone(),
+            sources,
+            resolvers,
+            plugins,
+            local_library,
+            streaming,
+            proxy,
+            tx,
+        );
+        (player, storage, dir)
+    }
+
+    #[tokio::test]
+    async fn decode_error_ignores_stale_stream_and_clears_stream_on_match() {
+        let (player, _storage, _dir) = make_player();
+        {
+            let mut st = player.state.write_or_recover();
+            st.status = PlayStatus::Playing;
+            st.track = Some(make_track("kw_2", Platform::Kw));
+            st.stream_url = Some("/api/stream/current".into());
+        }
+
+        // Stale decode error from an earlier track is ignored
+        let ignored =
+            player.report_decode_error("MEDIA_ERR_DECODE".into(), Some("/api/stream/previous"));
+        assert_eq!(ignored.status, PlayStatus::Playing);
+        assert_eq!(ignored.stream_url.as_deref(), Some("/api/stream/current"));
+        assert!(ignored.failure.is_none());
+
+        // Matching stream URL transitions to Failed and clears stream_url
+        let accepted =
+            player.report_decode_error("MEDIA_ERR_DECODE".into(), Some("/api/stream/current"));
+        assert_eq!(accepted.status, PlayStatus::Failed);
+        assert!(accepted.stream_url.is_none());
+        assert!(accepted.failure.is_some());
+    }
+
+    #[tokio::test]
+    async fn single_loop_skip_next_restarts_without_reresolving_and_streaming_mode_blocks_kw() {
+        let (player, storage, _dir) = make_player();
+        let t1 = make_track("kw_1", Platform::Kw);
+        {
+            *player.queue.write_or_recover() = vec![t1.clone()];
+            let mut st = player.state.write_or_recover();
+            st.status = PlayStatus::Paused;
+            st.play_mode = PlayMode::SingleLoop;
+            st.track = Some(t1.clone());
+            st.stream_url = Some("/api/stream/keepme".into());
+            st.progress = 120.0;
+            st.queue_index = 0;
+            st.queue_len = 1;
+        }
+
+        let looped = player.skip_next().await;
+        assert_eq!(looped.status, PlayStatus::Playing);
+        assert_eq!(looped.progress, 0.0);
+        assert_eq!(looped.stream_url.as_deref(), Some("/api/stream/keepme"));
+
+        let (q, qidx, mode) = player.queue_snapshot();
+        assert_eq!(q.len(), 1);
+        assert_eq!(qidx, 0);
+        assert_eq!(mode, PlayMode::SingleLoop);
+
+        // In Streaming Mode, Kw track returns explicit failure instead of leaking to LX
+        storage
+            .update_settings(AppSettingsPatch {
+                app_mode: Some(AppMode::Streaming),
+                ..Default::default()
+            })
+            .unwrap();
+        let blocked = player.play_track(t1, None, None).await;
+        assert_eq!(blocked.status, PlayStatus::Failed);
+        assert!(blocked.stream_url.is_none());
+        let failure = blocked.failure.expect("explicit failure expected");
+        assert_eq!(failure.attempts[0].source_name, "mode-guard");
     }
 }

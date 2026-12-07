@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
-import { qualityLabel, type Quality } from '../api/client';
+import { qualityLabel, type AppMode, type Quality } from '../api/client';
 import type { TranslationKey } from '../i18n';
 
 const QUALITY_OPTIONS: Quality[] = ['flac24bit', 'flac', '320k', '128k'];
 
 export interface QualityPopoverProps {
+  mode?: AppMode;
   playQuality: Quality;
   downloadQuality: Quality;
   badgeText: string;
@@ -17,6 +18,7 @@ export interface QualityPopoverProps {
 }
 
 export function QualityPopover({
+  mode = 'local',
   playQuality,
   downloadQuality,
   badgeText,
@@ -38,6 +40,7 @@ export function QualityPopover({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setOpen(false);
       }
@@ -97,33 +100,37 @@ export function QualityPopover({
             </div>
           </div>
 
-          <div className="quality-popover-divider" />
+          {mode !== 'streaming' && (
+            <>
+              <div className="quality-popover-divider" />
 
-          <div className="quality-popover-section">
-            <div className="quality-popover-heading">{t('player.downloadQualityLabel')}</div>
-            <div className="quality-popover-grid">
-              {QUALITY_OPTIONS.map((q) => {
-                const active = downloadQuality === q;
-                return (
-                  <button
-                    key={`dl-${q}`}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={active}
-                    className={`quality-opt-btn${active ? ' active' : ''}`}
-                    onClick={() => {
-                      onChangeDownloadQuality(q);
-                      setOpen(false);
-                    }}
-                    data-testid={`dl-quality-opt-${q}`}
-                  >
-                    <span>{qualityLabel(q)}</span>
-                    {active && <Check size={11} strokeWidth={2.8} />}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+              <div className="quality-popover-section">
+                <div className="quality-popover-heading">{t('player.downloadQualityLabel')}</div>
+                <div className="quality-popover-grid">
+                  {QUALITY_OPTIONS.map((q) => {
+                    const active = downloadQuality === q;
+                    return (
+                      <button
+                        key={`dl-${q}`}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        className={`quality-opt-btn${active ? ' active' : ''}`}
+                        onClick={() => {
+                          onChangeDownloadQuality(q);
+                          setOpen(false);
+                        }}
+                        data-testid={`dl-quality-opt-${q}`}
+                      >
+                        <span>{qualityLabel(q)}</span>
+                        {active && <Check size={11} strokeWidth={2.8} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
     </div>

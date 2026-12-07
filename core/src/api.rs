@@ -127,6 +127,8 @@ struct ProgressReport {
 #[derive(Debug, Deserialize)]
 struct DecodeErrorReport {
     detail: String,
+    #[serde(default, rename = "streamUrl")]
+    stream_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,7 +180,10 @@ struct PluginCredentialRequest {
 
 pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
     let proxy_router = Router::new()
-        .route("/api/stream/{token}", get(stream_handler))
+        .route(
+            "/api/stream/{token}",
+            get(stream_handler).head(stream_handler),
+        )
         .with_state(state.proxy.clone());
 
     let api = Router::new()
@@ -198,6 +203,7 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         .route("/api/downloads/{id}/resume", post(resume_download))
         .route("/api/downloads/{id}/reveal", post(reveal_download))
         .route("/api/player", get(get_player))
+        .route("/api/player/queue", get(get_player_queue))
         .route("/api/player/play", post(play_track))
         .route("/api/player/command", post(player_command))
         .route("/api/player/progress", post(report_progress))
@@ -241,6 +247,8 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             "/api/streaming/oauth/complete",
             post(complete_streaming_oauth),
         )
+        .route("/api/streaming/oauth/cancel", post(cancel_streaming_oauth))
+        .route("/api/desktop/pick-folder", post(pick_desktop_folder))
         .route(
             "/api/streaming/accounts/{platform}",
             delete(logout_streaming_account),
@@ -468,6 +476,15 @@ async fn get_player(State(st): State<AppState>) -> Json<Value> {
     Json(json!(st.player.snapshot()))
 }
 
+async fn get_player_queue(State(st): State<AppState>) -> Json<Value> {
+    let (queue, queue_index, play_mode) = st.player.queue_snapshot();
+    Json(json!({
+        "queue": queue,
+        "queueIndex": queue_index,
+        "playMode": play_mode,
+    }))
+}
+
 async fn play_track(State(st): State<AppState>, Json(req): Json<PlayRequest>) -> Json<Value> {
     let snap = st
         .player
@@ -515,7 +532,9 @@ async fn report_decode_error(
     State(st): State<AppState>,
     Json(req): Json<DecodeErrorReport>,
 ) -> Json<Value> {
-    let snap = st.player.report_decode_error(req.detail);
+    let snap = st
+        .player
+        .report_decode_error(req.detail, req.stream_url.as_deref());
     Json(json!(snap))
 }
 
@@ -885,6 +904,28 @@ async fn complete_streaming_oauth(
     }
 }
 
+async fn cancel_streaming_oauth(State(st): State<AppState>) -> impl IntoResponse {
+    match st.streaming.cancel_google_login().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn pick_desktop_folder(State(st): State<AppState>) -> impl IntoResponse {
+    match st.streaming.pick_desktop_folder().await {
+        Ok(path) => (StatusCode::OK, Json(json!({ "path": path }))).into_response(),
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            let status = if lower.contains("unavailable") || lower.contains("unsupported") {
+                StatusCode::NOT_IMPLEMENTED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": err }))).into_response()
+        }
+    }
+}
+
 async fn logout_streaming_account(
     State(st): State<AppState>,
     Path(platform_str): Path<String>,
@@ -976,8 +1017,12 @@ async fn update_settings(
     State(st): State<AppState>,
     Json(patch): Json<AppSettingsPatch>,
 ) -> impl IntoResponse {
+    let prev_download_dir = st.storage.get_settings().download_dir;
     match st.storage.update_settings(patch) {
         Ok(settings) => {
+            if settings.download_dir != prev_download_dir {
+                st.local_library.invalidate();
+            }
             let _ = st.events.send(ServerEvent::Settings(settings.clone()));
             (StatusCode::OK, Json(json!(settings))).into_response()
         }
@@ -1017,8 +1062,16 @@ mod tests {
             proxy.clone(),
             tx.clone(),
         );
-        let downloads =
-            DownloadManager::new(client.clone(), storage.clone(), sources.clone(), tx.clone());
+        let downloads = DownloadManager::new(
+            client.clone(),
+            storage.clone(),
+            sources.clone(),
+            resolvers.clone(),
+            plugins.clone(),
+            streaming.clone(),
+            local_library.clone(),
+            tx.clone(),
+        );
 
         let state = AppState {
             client: client.clone(),
@@ -1110,5 +1163,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+
+        // Player queue endpoint returns { queue, queueIndex, playMode }
+        let queue_resp = client
+            .get(format!("http://{addr}/api/player/queue"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(queue_resp.status(), StatusCode::OK);
+        let queue_json: Value = queue_resp.json().await.unwrap();
+        assert!(queue_json.get("queue").and_then(|v| v.as_array()).is_some());
+        assert_eq!(
+            queue_json.get("queueIndex").and_then(|v| v.as_u64()),
+            Some(0)
+        );
+        assert_eq!(
+            queue_json.get("playMode").and_then(|v| v.as_str()),
+            Some("listloop")
+        );
+
+        // Cancel OAuth succeeds cleanly even when no desktop bridge is running
+        let cancel_resp = client
+            .post(format!("http://{addr}/api/streaming/oauth/cancel"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        // Desktop folder picker returns 501 outside desktop app
+        let pick_resp = client
+            .post(format!("http://{addr}/api/desktop/pick-folder"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pick_resp.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }

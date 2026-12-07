@@ -9,6 +9,7 @@ use crate::streaming::qr;
 use crate::streaming::OfficialAudio;
 use reqwest::Client;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -109,13 +110,80 @@ pub fn normalize_cookie(raw: &str) -> Result<String, String> {
     Ok(joined)
 }
 
+fn derive_stable_device_id(hostname: &str, username: &str, home: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"1Music-NetEase-DeviceId-v1\0");
+    hasher.update(hostname.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(username.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(home.trim().as_bytes());
+    let digest = hasher.finalize();
+    hex::encode_upper(&digest[..26])
+}
+
 fn stable_device_id() -> &'static str {
     static DEVICE_ID: OnceLock<String> = OnceLock::new();
     DEVICE_ID.get_or_init(|| {
-        let mut bytes = [0u8; 26];
-        let _ = getrandom::getrandom(&mut bytes);
-        hex::encode_upper(bytes)
+        let hostname = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "1music-host".to_string());
+        let username = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "1music-user".to_string());
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "1music-home".to_string());
+        derive_stable_device_id(&hostname, &username, &home)
     })
+}
+
+fn build_eapi_cookie_header(
+    header_map: &BTreeMap<String, String>,
+    cookie_opt: Option<&str>,
+) -> String {
+    let mut merged = cookie_opt
+        .filter(|c| !c.trim().is_empty())
+        .map(parse_cookie_map)
+        .unwrap_or_default();
+    for (k, v) in header_map {
+        // Always refresh per-request client metadata, while preserving stored auth/tracking cookies
+        // (MUSIC_U, __csrf, NMTID, MUSIC_A_T, etc.)
+        if matches!(
+            k.as_str(),
+            "osver"
+                | "deviceId"
+                | "os"
+                | "appver"
+                | "versioncode"
+                | "mobilename"
+                | "buildver"
+                | "resolution"
+                | "channel"
+                | "requestId"
+        ) {
+            merged.insert(k.clone(), v.clone());
+        } else {
+            merged.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn parse_eapi_json(bytes: &[u8]) -> Result<Value, String> {
@@ -161,6 +229,9 @@ async fn eapi_post_host_with_cookies(
         if let Some(music_u) = cmap.get("MUSIC_U") {
             header_map.insert("MUSIC_U".to_string(), music_u.clone());
         }
+        if let Some(nmtid) = cmap.get("NMTID") {
+            header_map.insert("NMTID".to_string(), nmtid.clone());
+        }
         header_map.insert(
             "__csrf".to_string(),
             cmap.get("__csrf").cloned().unwrap_or_default(),
@@ -180,11 +251,7 @@ async fn eapi_post_host_with_cookies(
     payload_obj.insert("header".into(), Value::Object(header_json));
     payload_obj.insert("e_r".into(), Value::Bool(false));
 
-    let cookie_header = header_map
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let cookie_header = build_eapi_cookie_header(&header_map, cookie_opt);
 
     let params = eapi_encrypt(uri, &Value::Object(payload_obj))?;
     let resp = client
@@ -355,11 +422,7 @@ pub async fn fetch_profile(client: &Client, cookie: &str) -> Result<NeteaseProfi
         .and_then(|v| v.as_i64())
         .or_else(|| val.pointer("/account/vipType").and_then(|v| v.as_i64()))
         .unwrap_or(0);
-    let vip_label = if vip_type > 0 {
-        "黑胶 VIP".to_string()
-    } else {
-        "普通会员".to_string()
-    };
+    let vip_label = format_vip_label(vip_type);
 
     Ok(NeteaseProfile {
         user_id,
@@ -367,6 +430,25 @@ pub async fn fetch_profile(client: &Client, cookie: &str) -> Result<NeteaseProfi
         avatar_url,
         vip_label,
     })
+}
+
+pub fn format_vip_label(vip_type: i64) -> String {
+    if vip_type >= 11 {
+        "黑胶 VIP".to_string()
+    } else if vip_type > 0 {
+        "VIP 会员".to_string()
+    } else {
+        "普通会员".to_string()
+    }
+}
+
+fn check_auth_code(val: &Value) -> Result<(), String> {
+    if let Some(code) = val.get("code").and_then(|v| v.as_i64()) {
+        if code == 301 || code == 302 {
+            return Err("网易云登录状态已失效，请重新登录 / NetEase session expired".into());
+        }
+    }
+    Ok(())
 }
 
 pub async fn fetch_user_playlists(
@@ -390,6 +472,7 @@ pub async fn fetch_user_playlists(
         Some(cookie),
     )
     .await?;
+    check_auth_code(&val)?;
 
     let list = val
         .get("playlist")
@@ -461,6 +544,7 @@ pub async fn fetch_daily_recommend(client: &Client, cookie: &str) -> Result<Vec<
         Some(cookie),
     )
     .await?;
+    check_auth_code(&val)?;
 
     let songs = val
         .pointer("/data/dailySongs")
@@ -643,7 +727,7 @@ pub async fn resolve_official_playback(
 
         if is_trial_entry(entry, track.duration_secs) {
             saw_trial = true;
-            last_err = "NetEase returned 30s VIP trial clip".into();
+            last_err = "NetEase returned VIP trial clip".into();
             continue;
         }
 
@@ -709,9 +793,12 @@ pub fn is_trial_entry(entry: &Value, expected_duration_secs: f64) -> bool {
             return true;
         }
     }
-    if expected_duration_secs > 60.0 {
-        if let Some(ms) = entry.get("time").and_then(|v| v.as_u64()) {
-            if ms > 0 && ms <= 35_000 {
+    if let Some(ms) = entry.get("time").and_then(|v| v.as_u64()) {
+        if ms > 0 {
+            if expected_duration_secs > 90.0 && ms <= 62_000 {
+                return true;
+            }
+            if expected_duration_secs > 60.0 && ms <= 35_000 {
                 return true;
             }
         }
@@ -931,6 +1018,32 @@ mod tests {
             }),
             240.0
         ));
+        // 45s / 60s trial clip on a 4-minute track -> trial
+        assert!(is_trial_entry(
+            &json!({
+                "url": "https://example.com/clip45.mp3",
+                "freeTrialInfo": null,
+                "time": 45000
+            }),
+            240.0
+        ));
+        assert!(is_trial_entry(
+            &json!({
+                "url": "https://example.com/clip60.mp3",
+                "freeTrialInfo": null,
+                "time": 60000
+            }),
+            240.0
+        ));
+        // Legitimate 60s short interlude track -> NOT trial
+        assert!(!is_trial_entry(
+            &json!({
+                "url": "https://example.com/interlude.mp3",
+                "freeTrialInfo": null,
+                "time": 60000
+            }),
+            62.0
+        ));
         // Black Vinyl VIP receiving full track has resConsumable=true & freeTrialInfo=null -> MUST allow!
         assert!(!is_trial_entry(
             &json!({
@@ -941,5 +1054,48 @@ mod tests {
             }),
             240.0
         ));
+    }
+
+    #[test]
+    fn stable_device_id_is_deterministic_52_hex() {
+        let a = derive_stable_device_id("macbook", "alice", "/Users/alice");
+        let b = derive_stable_device_id("macbook", "alice", "/Users/alice");
+        let c = derive_stable_device_id("macbook", "bob", "/Users/bob");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 52);
+        assert!(a
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_lowercase()));
+        assert_eq!(stable_device_id().len(), 52);
+    }
+
+    #[test]
+    fn preserves_all_stored_cookies_in_eapi_header() {
+        let mut hdr = BTreeMap::new();
+        hdr.insert("deviceId".into(), "DEV123".into());
+        hdr.insert("os".into(), "pc".into());
+        hdr.insert("MUSIC_U".into(), "mu_tok".into());
+        hdr.insert("__csrf".into(), "csrf_tok".into());
+
+        let cookie = build_eapi_cookie_header(
+            &hdr,
+            Some("MUSIC_U=mu_tok; __csrf=csrf_tok; NMTID=nm_999; MUSIC_A_T=at_888; WEVNSM=1.0.0"),
+        );
+        assert!(cookie.contains("MUSIC_U=mu_tok"));
+        assert!(cookie.contains("__csrf=csrf_tok"));
+        assert!(cookie.contains("NMTID=nm_999"));
+        assert!(cookie.contains("MUSIC_A_T=at_888"));
+        assert!(cookie.contains("WEVNSM=1.0.0"));
+        assert!(cookie.contains("deviceId=DEV123"));
+    }
+
+    #[test]
+    fn distinguishes_netease_vip_tiers() {
+        assert_eq!(format_vip_label(11), "黑胶 VIP");
+        assert_eq!(format_vip_label(12), "黑胶 VIP");
+        assert_eq!(format_vip_label(1), "VIP 会员");
+        assert_eq!(format_vip_label(5), "VIP 会员");
+        assert_eq!(format_vip_label(0), "普通会员");
     }
 }

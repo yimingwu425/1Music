@@ -11,13 +11,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const YTM_ORIGIN: &str = "https://music.youtube.com";
-const WEB_REMIX_VERSION: &str = "1.20260114.03.00";
+const WEB_REMIX_VERSION: &str = "1.20261201.01.00";
 const DESKTOP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Clone, Default)]
 pub struct YtmCredentials {
     pub cookie: String,
     pub sapisid: String,
+    pub sapisid_raw: Option<String>,
+    pub sapisid_1p: Option<String>,
+    pub sapisid_3p: Option<String>,
     pub visitor_data: String,
     pub data_sync_id: String,
 }
@@ -27,6 +30,9 @@ impl std::fmt::Debug for YtmCredentials {
         f.debug_struct("YtmCredentials")
             .field("cookie", &"[REDACTED]")
             .field("sapisid", &"[REDACTED]")
+            .field("has_sapisid", &self.sapisid_raw.is_some())
+            .field("has_1p", &self.sapisid_1p.is_some())
+            .field("has_3p", &self.sapisid_3p.is_some())
             .field("visitor_data", &(!self.visitor_data.is_empty()))
             .field("data_sync_id", &(!self.data_sync_id.is_empty()))
             .finish()
@@ -80,10 +86,57 @@ pub fn extract_sapisid(raw_cookie: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn build_sapisidhash(secret: &str, origin: &str, ts_secs: u64) -> String {
+pub fn build_sapisidhash_with_scheme(
+    scheme: &str,
+    secret: &str,
+    origin: &str,
+    ts_secs: u64,
+) -> String {
     let input = format!("{ts_secs} {secret} {origin}");
     let digest = hex::encode(Sha1::digest(input.as_bytes()));
-    format!("SAPISIDHASH {ts_secs}_{digest}")
+    format!("{scheme} {ts_secs}_{digest}")
+}
+
+pub fn build_sapisidhash(secret: &str, origin: &str, ts_secs: u64) -> String {
+    build_sapisidhash_with_scheme("SAPISIDHASH", secret, origin, ts_secs)
+}
+
+pub fn build_authorization_header(creds: &YtmCredentials, origin: &str, ts_secs: u64) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(ref s) = creds.sapisid_raw {
+        if !s.is_empty() {
+            parts.push(build_sapisidhash_with_scheme(
+                "SAPISIDHASH",
+                s,
+                origin,
+                ts_secs,
+            ));
+        }
+    }
+    if let Some(ref s) = creds.sapisid_1p {
+        if !s.is_empty() {
+            parts.push(build_sapisidhash_with_scheme(
+                "SAPISID1PHASH",
+                s,
+                origin,
+                ts_secs,
+            ));
+        }
+    }
+    if let Some(ref s) = creds.sapisid_3p {
+        if !s.is_empty() {
+            parts.push(build_sapisidhash_with_scheme(
+                "SAPISID3PHASH",
+                s,
+                origin,
+                ts_secs,
+            ));
+        }
+    }
+    if parts.is_empty() && !creds.sapisid.is_empty() {
+        parts.push(build_sapisidhash(&creds.sapisid, origin, ts_secs));
+    }
+    parts.join(" ")
 }
 
 fn validate_optional_header_field(val: Option<&str>, name: &str) -> Result<String, String> {
@@ -108,12 +161,19 @@ pub fn parse_credentials(
         return Err("Cookie 长度超出限制 / Cookie exceeds 32 KiB limit".into());
     }
     let map = parse_cookie_map(raw_cookie);
-    let sapisid = map
-        .get("__Secure-3PAPISID")
-        .or_else(|| map.get("SAPISID"))
-        .or_else(|| map.get("__Secure-1PAPISID"))
+    let sapisid_raw = map.get("SAPISID").cloned().filter(|s| !s.is_empty());
+    let sapisid_1p = map
+        .get("__Secure-1PAPISID")
         .cloned()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let sapisid_3p = map
+        .get("__Secure-3PAPISID")
+        .cloned()
+        .filter(|s| !s.is_empty());
+    let sapisid = sapisid_3p
+        .clone()
+        .or_else(|| sapisid_raw.clone())
+        .or_else(|| sapisid_1p.clone())
         .ok_or_else(|| {
             "YouTube Music Cookie 缺少 SAPISID / __Secure-3PAPISID / Missing SAPISID in YouTube Music cookie"
                 .to_string()
@@ -132,6 +192,9 @@ pub fn parse_credentials(
     Ok(YtmCredentials {
         cookie,
         sapisid,
+        sapisid_raw,
+        sapisid_1p,
+        sapisid_3p,
         visitor_data,
         data_sync_id,
     })
@@ -223,7 +286,7 @@ async fn web_remix_post(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let auth = build_sapisidhash(&creds.sapisid, YTM_ORIGIN, ts);
+        let auth = build_authorization_header(creds, YTM_ORIGIN, ts);
         req = req
             .header("Cookie", &creds.cookie)
             .header("Authorization", auth)
@@ -238,7 +301,7 @@ async fn web_remix_post(
         .json(&Value::Object(body))
         .send()
         .await
-        .map_err(|e| format!("YouTube Music {endpoint} failed: {e}"))?;
+        .map_err(|e| format!("YouTube Music {endpoint} failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!(
             "YouTube Music {endpoint} HTTP {}",
@@ -247,7 +310,28 @@ async fn web_remix_post(
     }
     resp.json::<Value>()
         .await
-        .map_err(|e| format!("YouTube Music {endpoint} JSON error: {e}"))
+        .map_err(|e| format!("YouTube Music {endpoint} JSON error: {}", e.without_url()))
+}
+
+fn is_response_logged_out(val: &Value) -> bool {
+    let Some(services) = val
+        .pointer("/responseContext/serviceTrackingParams")
+        .and_then(|v| v.as_array())
+    else {
+        return false;
+    };
+    for svc in services {
+        if let Some(params) = svc.get("params").and_then(|v| v.as_array()) {
+            for p in params {
+                let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                if (key == "logged_in" || key == "yt_li") && value == "0" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub async fn fetch_profile(client: &Client, creds: &YtmCredentials) -> Result<YtmProfile, String> {
@@ -300,16 +384,12 @@ pub async fn fetch_profile(client: &Client, creds: &YtmCredentials) -> Result<Yt
     })
 }
 
-pub async fn fetch_user_playlists(
-    client: &Client,
-    creds: &YtmCredentials,
-) -> Result<Vec<CollectionSummary>, String> {
-    let mut body = serde_json::Map::new();
-    body.insert(
-        "browseId".into(),
-        Value::String("FEmusic_liked_playlists".into()),
-    );
-    let val = web_remix_post(client, "browse", body, Some(creds)).await?;
+fn parse_user_playlists_response(val: &Value) -> Result<Vec<CollectionSummary>, String> {
+    if is_response_logged_out(val) {
+        return Err(
+            "YouTube Music 登录态已失效，请重新登录 / YouTube Music session expired".into(),
+        );
+    }
 
     let mut out = vec![CollectionSummary {
         id: "LM".into(),
@@ -326,13 +406,38 @@ pub async fn fetch_user_playlists(
     seen.insert("LM".to_string());
 
     let mut collected = Vec::new();
-    collect_two_row_items(&val, "playlist", &mut collected);
-    for item in collected {
+    collect_two_row_items(val, "playlist", &mut collected);
+    for mut item in collected {
+        if item.id == "LM" || item.id == "VLLM" {
+            // Replace synthetic coverless Liked Music entry with the real item from InnerTube
+            item.id = "LM".into();
+            if item.title.trim().is_empty() {
+                item.title = "Liked Music".into();
+            }
+            if item.subtitle.trim().is_empty() || item.subtitle == "YouTube Music" {
+                item.subtitle = "YouTube Music · 我喜欢的音乐".into();
+            }
+            out[0] = item;
+            continue;
+        }
         if seen.insert(item.id.clone()) {
             out.push(item);
         }
     }
     Ok(out)
+}
+
+pub async fn fetch_user_playlists(
+    client: &Client,
+    creds: &YtmCredentials,
+) -> Result<Vec<CollectionSummary>, String> {
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "browseId".into(),
+        Value::String("FEmusic_liked_playlists".into()),
+    );
+    let val = web_remix_post(client, "browse", body, Some(creds)).await?;
+    parse_user_playlists_response(&val)
 }
 
 pub async fn fetch_home_playlists(
@@ -356,7 +461,6 @@ pub async fn fetch_charts(
 ) -> Vec<CollectionSummary> {
     let mut body = serde_json::Map::new();
     body.insert("browseId".into(), Value::String("FEmusic_charts".into()));
-    body.insert("params".into(), Value::String("ggMGCgQIgAQ%3D".into()));
     let Ok(val) = web_remix_post(client, "browse", body, creds_opt).await else {
         return Vec::new();
     };
@@ -450,11 +554,6 @@ pub async fn search_songs(
 ) -> Result<Vec<Track>, String> {
     let mut body = serde_json::Map::new();
     body.insert("query".into(), Value::String(query.to_string()));
-    // Songs filter parameter in YouTube Music InnerTube
-    body.insert(
-        "params".into(),
-        Value::String("EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D".into()),
-    );
     let val = web_remix_post(client, "search", body, creds_opt).await?;
 
     let mut tracks = Vec::new();
@@ -469,6 +568,7 @@ struct PlayerClientProfile {
     client_id: &'static str,
     version: &'static str,
     user_agent: &'static str,
+    player_url: &'static str,
     extra_client_fields: fn(&mut serde_json::Map<String, Value>),
     use_auth: bool,
 }
@@ -497,12 +597,16 @@ fn fill_visionos(m: &mut serde_json::Map<String, Value>) {
 
 fn fill_web_remix(_m: &mut serde_json::Map<String, Value>) {}
 
+const WWW_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YTM_PLAYER_URL: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
+
 const PLAYER_PROFILES: &[PlayerClientProfile] = &[
     PlayerClientProfile {
         name: "ANDROID_VR",
         client_id: "28",
         version: "1.65.10",
         user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        player_url: WWW_PLAYER_URL,
         extra_client_fields: fill_android_vr,
         use_auth: false,
     },
@@ -511,6 +615,7 @@ const PLAYER_PROFILES: &[PlayerClientProfile] = &[
         client_id: "5",
         version: "21.03.1",
         user_agent: "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)",
+        player_url: WWW_PLAYER_URL,
         extra_client_fields: fill_ios,
         use_auth: false,
     },
@@ -519,6 +624,7 @@ const PLAYER_PROFILES: &[PlayerClientProfile] = &[
         client_id: "101",
         version: "0.1",
         user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+        player_url: WWW_PLAYER_URL,
         extra_client_fields: fill_visionos,
         use_auth: false,
     },
@@ -527,10 +633,44 @@ const PLAYER_PROFILES: &[PlayerClientProfile] = &[
         client_id: "67",
         version: WEB_REMIX_VERSION,
         user_agent: DESKTOP_UA,
+        player_url: YTM_PLAYER_URL,
         extra_client_fields: fill_web_remix,
         use_auth: true,
     },
 ];
+
+async fn probe_direct_audio_url(
+    client: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Result<(), String> {
+    let mut req = client
+        .get(url)
+        .timeout(Duration::from_secs(3))
+        .header("Range", "bytes=0-1023");
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("probe failed: {}", e.without_url()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct_lower = ct.to_ascii_lowercase();
+        if ct_lower.starts_with("text/") || ct_lower.contains("html") || ct_lower.contains("json") {
+            return Err(format!("unexpected content-type {ct}"));
+        }
+    }
+    Ok(())
+}
 
 pub async fn resolve_official_playback(
     client: &Client,
@@ -544,18 +684,27 @@ pub async fn resolve_official_playback(
         return Err("missing YouTube Music videoId".into());
     }
 
-    let visitor = creds_opt
-        .map(|c| c.visitor_data.as_str())
+    let anon_visitor = anon_visitor_data.map(str::trim).filter(|s| !s.is_empty());
+    let auth_visitor = creds_opt
+        .map(|c| c.visitor_data.trim())
         .filter(|s| !s.is_empty())
-        .or_else(|| anon_visitor_data.filter(|s| !s.is_empty()));
+        .or(anon_visitor);
 
     let target_bitrate: u64 = match preferred_quality {
         Quality::Flac24Bit | Quality::Flac | Quality::Mp3320k => 256_000,
         Quality::Mp3128k => 128_000,
     };
     let mut last_err = String::new();
+    let mut webm_fallback: Option<OfficialAudio> = None;
 
     for profile in PLAYER_PROFILES {
+        // Never inject logged-in WEB_REMIX visitorData into unauthenticated mobile/VR clients
+        let visitor = if profile.use_auth {
+            auth_visitor
+        } else {
+            anon_visitor
+        };
+
         let mut client_obj = serde_json::Map::new();
         client_obj.insert("clientName".into(), json!(profile.name));
         client_obj.insert("clientVersion".into(), json!(profile.version));
@@ -574,7 +723,7 @@ pub async fn resolve_official_playback(
         });
 
         let mut req = client
-            .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .post(profile.player_url)
             .timeout(Duration::from_secs(10))
             .header("User-Agent", profile.user_agent)
             .header("X-YouTube-Client-Name", profile.client_id)
@@ -595,7 +744,7 @@ pub async fn resolve_official_playback(
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let auth = build_sapisidhash(&creds.sapisid, YTM_ORIGIN, ts);
+                let auth = build_authorization_header(creds, YTM_ORIGIN, ts);
                 req = req
                     .header("Cookie", &creds.cookie)
                     .header("Authorization", auth)
@@ -638,28 +787,68 @@ pub async fn resolve_official_playback(
             .cloned()
             .unwrap_or_default();
 
-        if let Some((url, mime, bitrate)) = pick_best_audio_format(&formats, target_bitrate) {
-            let resolved_q = if bitrate >= 200_000 {
-                Quality::Mp3320k
-            } else {
-                Quality::Mp3128k
-            };
-            let mut headers = HashMap::new();
-            headers.insert("User-Agent".into(), profile.user_agent.into());
-            // Only attach web Origin/Referer for WEB_REMIX; native mobile/VR streams reject web Origin
-            if profile.use_auth {
-                headers.insert("Origin".into(), YTM_ORIGIN.into());
-                headers.insert("Referer".into(), "https://music.youtube.com/".into());
-            }
-            return Ok(OfficialAudio {
-                url,
-                quality: resolved_q,
-                content_type: Some(mime),
-                headers,
-                source_label: "YouTube Music 官方直连".into(),
-            });
+        let (best_aac, best_other) = pick_audio_candidates(&formats, target_bitrate);
+
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".into(), profile.user_agent.into());
+        // Only attach web Origin/Referer for WEB_REMIX; native mobile/VR streams reject web Origin
+        if profile.use_auth {
+            headers.insert("Origin".into(), YTM_ORIGIN.into());
+            headers.insert("Referer".into(), "https://music.youtube.com/".into());
         }
-        last_err = format!("{} had no direct audio stream URL", profile.name);
+
+        if let Some((url, mime, bitrate)) = best_aac {
+            match probe_direct_audio_url(client, &url, &headers).await {
+                Ok(()) => {
+                    let resolved_q = if bitrate >= 200_000 {
+                        Quality::Mp3320k
+                    } else {
+                        Quality::Mp3128k
+                    };
+                    return Ok(OfficialAudio {
+                        url,
+                        quality: resolved_q,
+                        content_type: Some(mime),
+                        headers,
+                        source_label: "YouTube Music 官方直连".into(),
+                    });
+                }
+                Err(err) => {
+                    last_err = format!("{} stream probe failed: {err}", profile.name);
+                    continue;
+                }
+            }
+        }
+
+        if webm_fallback.is_none() {
+            if let Some((url, mime, bitrate)) = best_other {
+                match probe_direct_audio_url(client, &url, &headers).await {
+                    Ok(()) => {
+                        let resolved_q = if bitrate >= 200_000 {
+                            Quality::Mp3320k
+                        } else {
+                            Quality::Mp3128k
+                        };
+                        webm_fallback = Some(OfficialAudio {
+                            url,
+                            quality: resolved_q,
+                            content_type: Some(mime),
+                            headers,
+                            source_label: "YouTube Music 官方直连".into(),
+                        });
+                    }
+                    Err(err) => {
+                        last_err = format!("{} fallback probe failed: {err}", profile.name);
+                    }
+                }
+            } else {
+                last_err = format!("{} had no direct audio stream URL", profile.name);
+            }
+        }
+    }
+
+    if let Some(fallback) = webm_fallback {
+        return Ok(fallback);
     }
 
     Err(if last_err.is_empty() {
@@ -669,12 +858,44 @@ pub async fn resolve_official_playback(
     })
 }
 
-pub fn pick_best_audio_format(
+fn extract_codecs(mime_full: &str) -> Option<String> {
+    for param in mime_full.split(';').skip(1) {
+        let trimmed = param.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("codecs=") {
+            let val = trimmed[7..].trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                return Some(val.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn has_unsupported_surround_codec(codecs: &str) -> bool {
+    codecs
+        .split(',')
+        .map(str::trim)
+        .any(|c| matches!(c, "ec-3" | "ac-3" | "ac-4" | "dtsc" | "dtse" | "dtsx"))
+}
+
+fn is_wkwebview_aac_codecs(codecs: &str) -> bool {
+    if has_unsupported_surround_codec(codecs) {
+        return false;
+    }
+    codecs
+        .split(',')
+        .map(str::trim)
+        .any(|c| c == "mp4a.40.2" || c == "mp4a.40.5")
+}
+
+type AudioCandidate = (String, String, u64);
+
+fn pick_audio_candidates(
     formats: &[Value],
     target_bitrate: u64,
-) -> Option<(String, String, u64)> {
+) -> (Option<AudioCandidate>, Option<AudioCandidate>) {
     // Tuple: (url, mime, bitrate, is_non_default_dub)
-    let mut mp4_candidates: Vec<(String, String, u64, bool)> = Vec::new();
+    let mut aac_candidates: Vec<(String, String, u64, bool)> = Vec::new();
     let mut other_candidates: Vec<(String, String, u64, bool)> = Vec::new();
 
     for f in formats {
@@ -687,7 +908,7 @@ pub fn pick_best_audio_format(
             continue;
         };
         let mime_full = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
-        if !mime_full.starts_with("audio/") {
+        if !mime_full.to_ascii_lowercase().starts_with("audio/") {
             continue;
         }
         if f.pointer("/audioTrack/isAutoDubbed")
@@ -705,7 +926,8 @@ pub fn pick_best_audio_format(
             .next()
             .unwrap_or("audio/mp4")
             .trim()
-            .to_string();
+            .to_ascii_lowercase();
+        let codecs = extract_codecs(mime_full);
         let bitrate = f
             .get("bitrate")
             .or_else(|| f.get("averageBitrate"))
@@ -713,25 +935,49 @@ pub fn pick_best_audio_format(
             .unwrap_or(128_000);
 
         if mime == "audio/mp4" {
-            mp4_candidates.push((url.to_string(), mime, bitrate, is_non_default_dub));
+            match codecs.as_deref() {
+                Some(c) if is_wkwebview_aac_codecs(c) => {
+                    aac_candidates.push((url.to_string(), mime, bitrate, is_non_default_dub));
+                }
+                Some(_) => {
+                    // Reject non-AAC audio/mp4 (e.g. ec-3 / ac-3 / opus-in-mp4) for WKWebView safety
+                    continue;
+                }
+                None => {
+                    // Bare audio/mp4 with unknown codecs: treat as fallback only if no explicit AAC
+                    other_candidates.push((url.to_string(), mime, bitrate, is_non_default_dub));
+                }
+            }
         } else {
+            if let Some(c) = codecs.as_deref() {
+                if has_unsupported_surround_codec(c) {
+                    continue;
+                }
+            }
             other_candidates.push((url.to_string(), mime, bitrate, is_non_default_dub));
         }
     }
 
-    // Prefer audio/mp4 (AAC) for universal WKWebView + Chromium playback, then fall back to webm/opus
-    let pool = if !mp4_candidates.is_empty() {
-        &mut mp4_candidates
-    } else {
-        &mut other_candidates
-    };
-    if pool.is_empty() {
-        return None;
-    }
-    // Prefer default audio track over non-default language dubs, then closest bitrate
-    pool.sort_by_key(|(_, _, br, non_default)| (*non_default, br.abs_diff(target_bitrate)));
-    pool.first()
-        .map(|(url, mime, br, _)| (url.clone(), mime.clone(), *br))
+    aac_candidates
+        .sort_by_key(|(_, _, br, non_default)| (*non_default, br.abs_diff(target_bitrate)));
+    other_candidates
+        .sort_by_key(|(_, _, br, non_default)| (*non_default, br.abs_diff(target_bitrate)));
+
+    let best_aac = aac_candidates
+        .first()
+        .map(|(url, mime, br, _)| (url.clone(), mime.clone(), *br));
+    let best_other = other_candidates
+        .first()
+        .map(|(url, mime, br, _)| (url.clone(), mime.clone(), *br));
+    (best_aac, best_other)
+}
+
+pub fn pick_best_audio_format(
+    formats: &[Value],
+    target_bitrate: u64,
+) -> Option<(String, String, u64)> {
+    let (best_aac, best_other) = pick_audio_candidates(formats, target_bitrate);
+    best_aac.or(best_other)
 }
 
 fn extract_runs_text(val: Option<&Value>) -> Option<String> {
@@ -878,6 +1124,60 @@ fn collect_responsive_tracks(val: &Value, out: &mut Vec<Track>, seen: &mut HashS
     }
 }
 
+fn is_non_artist_meta_token(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || matches!(trimmed, "•" | "·" | "&" | "," | "-" | "|") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "song"
+            | "video"
+            | "music video"
+            | "single"
+            | "ep"
+            | "album"
+            | "playlist"
+            | "podcast"
+            | "episode"
+            | "artist"
+            | "profile"
+            | "audiobook"
+            | "live"
+            | "explicit"
+            | "plays"
+            | "views"
+            | "歌曲"
+            | "视频"
+            | "专辑"
+            | "单曲"
+    ) {
+        return true;
+    }
+    if lower.ends_with(" plays")
+        || lower.ends_with(" play")
+        || lower.ends_with(" views")
+        || lower.ends_with(" view")
+        || lower.ends_with(" subscribers")
+        || lower.ends_with(" monthly audience")
+        || lower.ends_with(" listeners")
+        || lower.ends_with(" songs")
+        || lower.ends_with(" 次播放")
+        || lower.ends_with(" 次观看")
+    {
+        return true;
+    }
+    if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    const MONTHS: [&str; 12] = [
+        "jan ", "feb ", "mar ", "apr ", "may ", "jun ", "jul ", "aug ", "sep ", "oct ", "nov ",
+        "dec ",
+    ];
+    MONTHS.iter().any(|m| lower.starts_with(m)) && trimmed.chars().any(|c| c.is_ascii_digit())
+}
+
 fn parse_responsive_track(item: &Value) -> Option<Track> {
     let video_id = item
         .pointer("/playlistItemData/videoId")
@@ -919,7 +1219,7 @@ fn parse_responsive_track(item: &Value) -> Option<Track> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if text.is_empty() || text == "•" || text == "&" || text == "," || text == "Song" {
+        if is_non_artist_meta_token(text) {
             continue;
         }
         if parse_mmss(text).is_some() {
@@ -932,8 +1232,46 @@ fn parse_responsive_track(item: &Value) -> Option<Track> {
             .unwrap_or("");
         if page_type == "MUSIC_PAGE_TYPE_ALBUM" {
             album_name = text.to_string();
-        } else if page_type == "MUSIC_PAGE_TYPE_ARTIST" || singers.is_empty() {
+        } else if matches!(
+            page_type,
+            "MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL"
+        ) {
             singers.push(text.to_string());
+        } else if page_type == "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE" {
+            if album_name.is_empty() {
+                album_name = text.to_string();
+            }
+            if singers.is_empty() {
+                singers.push(text.to_string());
+            }
+        } else if singers.is_empty() {
+            singers.push(text.to_string());
+        }
+    }
+
+    if album_name.is_empty() {
+        if let Some(col2_runs) = flex
+            .get(2)
+            .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs"))
+            .and_then(|v| v.as_array())
+        {
+            for run in col2_runs {
+                let page_type = run
+                    .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if page_type == "MUSIC_PAGE_TYPE_ALBUM" {
+                    if let Some(t) = run
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        album_name = t.to_string();
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -1026,6 +1364,29 @@ mod tests {
     }
 
     #[test]
+    fn emits_matching_sapisid_authorization_schemes() {
+        let only_3p = parse_credentials("__Secure-3PAPISID=tok3p", None, None).unwrap();
+        let hdr_3p = build_authorization_header(&only_3p, YTM_ORIGIN, 1_700_000_000);
+        assert!(hdr_3p.starts_with("SAPISID3PHASH 1700000000_"));
+        assert!(!hdr_3p.contains("SAPISIDHASH "));
+
+        let only_1p = parse_credentials("__Secure-1PAPISID=tok1p", None, None).unwrap();
+        let hdr_1p = build_authorization_header(&only_1p, YTM_ORIGIN, 1_700_000_000);
+        assert!(hdr_1p.starts_with("SAPISID1PHASH 1700000000_"));
+
+        let multi = parse_credentials(
+            "SAPISID=rawtok; __Secure-1PAPISID=tok1p; __Secure-3PAPISID=tok3p",
+            None,
+            None,
+        )
+        .unwrap();
+        let hdr_multi = build_authorization_header(&multi, YTM_ORIGIN, 1_700_000_000);
+        assert!(hdr_multi.contains("SAPISIDHASH 1700000000_"));
+        assert!(hdr_multi.contains("SAPISID1PHASH 1700000000_"));
+        assert!(hdr_multi.contains("SAPISID3PHASH 1700000000_"));
+    }
+
+    #[test]
     fn extracts_sapisid_in_priority_order() {
         assert_eq!(
             extract_sapisid("SAPISID=old; __Secure-3PAPISID=pref").as_deref(),
@@ -1048,6 +1409,11 @@ mod tests {
                 "audioTrack": { "isAutoDubbed": true }
             }),
             json!({
+                "url": "https://cdn.example/ec3.m4a",
+                "mimeType": "audio/mp4; codecs=\"ec-3\"",
+                "bitrate": 256000
+            }),
+            json!({
                 "url": "https://cdn.example/opus.webm",
                 "mimeType": "audio/webm; codecs=\"opus\"",
                 "bitrate": 160000
@@ -1061,5 +1427,106 @@ mod tests {
         let picked = pick_best_audio_format(&formats, 256_000).unwrap();
         assert_eq!(picked.0, "https://cdn.example/aac.m4a");
         assert_eq!(picked.1, "audio/mp4");
+
+        // Rejects ec-3/ac-3 inside audio/mp4 and falls back to webm if no AAC is present
+        let no_aac = vec![
+            json!({
+                "url": "https://cdn.example/ac3.m4a",
+                "mimeType": "audio/mp4; codecs=\"ac-3\"",
+                "bitrate": 384000
+            }),
+            json!({
+                "url": "https://cdn.example/opus.webm",
+                "mimeType": "audio/webm; codecs=\"opus\"",
+                "bitrate": 160000
+            }),
+        ];
+        let (aac, fallback) = pick_audio_candidates(&no_aac, 256_000);
+        assert!(aac.is_none());
+        assert_eq!(fallback.unwrap().0, "https://cdn.example/opus.webm");
+    }
+
+    #[test]
+    fn replaces_synthetic_lm_with_real_vllm_and_detects_logged_out() {
+        let real_resp = json!({
+            "contents": {
+                "items": [
+                    {
+                        "musicTwoRowItemRenderer": {
+                            "title": { "runs": [{ "text": "Liked Music" }] },
+                            "subtitle": { "runs": [{ "text": "Auto playlist • 88 songs" }] },
+                            "thumbnailRenderer": {
+                                "musicThumbnailRenderer": {
+                                    "thumbnail": { "thumbnails": [{ "url": "https://img.example/lm.jpg" }] }
+                                }
+                            },
+                            "navigationEndpoint": {
+                                "browseEndpoint": { "browseId": "VLLM" }
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        let playlists = parse_user_playlists_response(&real_resp).unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "LM");
+        assert_eq!(
+            playlists[0].cover_url.as_deref(),
+            Some("https://img.example/lm.jpg")
+        );
+        assert!(playlists[0].subtitle.contains("88 songs"));
+
+        let logged_out = json!({
+            "responseContext": {
+                "serviceTrackingParams": [
+                    { "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "0" }] }
+                ]
+            }
+        });
+        assert!(parse_user_playlists_response(&logged_out).is_err());
+    }
+
+    #[test]
+    fn skips_non_artist_tokens_in_responsive_track() {
+        let item = json!({
+            "playlistItemData": { "videoId": "wr-6wwt8RXk" },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "霍元甲" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                { "text": "Video" },
+                                { "text": " • " },
+                                {
+                                    "text": "Jay Chou",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseEndpointContextSupportedConfigs": {
+                                                "browseEndpointContextMusicConfig": {
+                                                    "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                { "text": " • " },
+                                { "text": "36M views" },
+                                { "text": " • " },
+                                { "text": "4:39" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+        let track = parse_responsive_track(&item).unwrap();
+        assert_eq!(track.singer, "Jay Chou");
+        assert_eq!(track.duration_secs, 279.0);
     }
 }
