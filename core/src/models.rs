@@ -820,6 +820,89 @@ pub struct StreamingLibraryOverview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    pub tracks: Vec<Track>,
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
+    pub queue_len: usize,
+    pub play_mode: PlayMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedPlayerSession {
+    pub track: Option<Track>,
+    #[serde(default)]
+    pub queue: Vec<Track>,
+    #[serde(default)]
+    pub queue_index: usize,
+    #[serde(default)]
+    pub progress: f64,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default = "default_session_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub play_mode: PlayMode,
+}
+
+fn default_session_volume() -> f32 {
+    0.85
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPlaylistSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub cover_url: Option<String>,
+    pub track_count: usize,
+    pub total_duration_secs: f64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPlaylistDetail {
+    pub summary: UserPlaylistSummary,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayHistoryEntry {
+    pub track: Track,
+    pub play_count: u32,
+    pub last_played_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAudioInspection {
+    pub id: String,
+    pub file_name: String,
+    pub format: String,
+    pub file_size_bytes: u64,
+    pub duration_secs: f64,
+    pub sample_rate_hz: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+    pub overall_bitrate_kbps: Option<u32>,
+    pub audio_bitrate_kbps: Option<u32>,
+    pub has_cover: bool,
+    pub cover_mime: Option<String>,
+    pub has_embedded_lyrics: bool,
+    pub lyric_lines: usize,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ServerEvent {
     Player(PlayerSnapshot),
@@ -831,6 +914,9 @@ pub enum ServerEvent {
     ResolversUpdated,
     PluginsUpdated,
     AccountsUpdated,
+    QueueUpdated,
+    PlaylistsUpdated,
+    HistoryUpdated,
 }
 
 pub fn format_play_time(secs: f64) -> String {

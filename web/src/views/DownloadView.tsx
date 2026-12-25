@@ -2,6 +2,9 @@ import { useMemo, useState } from 'react';
 import {
   Download,
   FolderOpen,
+  FolderPlus,
+  ListEnd,
+  ListPlus,
   Music,
   Pause,
   Play,
@@ -27,6 +30,9 @@ const IN_PROGRESS_KPI_STATUSES = new Set<DownloadStatus>(['waiting', 'running', 
 export interface DownloadViewProps {
   downloads: DownloadTask[];
   onPlay: (track: Track, queue: Track[]) => void;
+  onPlayNext?: (track: Track) => void;
+  onAddToQueue?: (track: Track) => void;
+  onAddToPlaylist?: (tracks: Track[]) => void;
   onNotifyError: (msg: string) => void;
   onGoSearch: () => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
@@ -35,6 +41,9 @@ export interface DownloadViewProps {
 export function DownloadView({
   downloads,
   onPlay,
+  onPlayNext,
+  onAddToQueue,
+  onAddToPlaylist,
   onNotifyError,
   onGoSearch,
   t,
@@ -330,6 +339,42 @@ export function DownloadView({
                       >
                         <Play size={15} strokeWidth={1.9} fill="currentColor" />
                       </button>
+                      {onPlayNext && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onPlayNext(task.track)}
+                          title={t('track.playNext')}
+                          aria-label={t('track.playNext')}
+                          data-testid="download-play-next-btn"
+                        >
+                          <ListPlus size={15} strokeWidth={1.8} />
+                        </button>
+                      )}
+                      {onAddToQueue && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onAddToQueue(task.track)}
+                          title={t('track.addToQueue')}
+                          aria-label={t('track.addToQueue')}
+                          data-testid="download-add-queue-btn"
+                        >
+                          <ListEnd size={15} strokeWidth={1.8} />
+                        </button>
+                      )}
+                      {onAddToPlaylist && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onAddToPlaylist([task.track])}
+                          title={t('track.addToPlaylist')}
+                          aria-label={t('track.addToPlaylist')}
+                          data-testid="download-add-playlist-btn"
+                        >
+                          <FolderPlus size={15} strokeWidth={1.75} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="icon-btn"

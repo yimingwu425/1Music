@@ -459,9 +459,9 @@ button:disabled {
 
 .track-row {
   display: grid;
-  grid-template-columns: 28px 44px minmax(0, 1.5fr) minmax(0, 1fr) 86px 54px 104px;
+  grid-template-columns: 26px 42px minmax(0, 1.55fr) minmax(0, 0.85fr) auto 50px auto;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 9px 12px;
   border-radius: var(--r-row);
   transition: background 140ms ease;
@@ -585,6 +585,13 @@ button:disabled {
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
+  flex-shrink: 0;
+}
+
+.track-actions .icon-btn {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
 }
 
 .batch-bar {
@@ -615,20 +622,21 @@ button:disabled {
 .page-title {
   margin: 0;
   font-size: 28px;
-  font-weight: 650;
+  font-weight: 700;
   letter-spacing: -0.025em;
   color: var(--text);
 }
 
 .kpi-strip {
   display: flex;
+  flex-wrap: wrap;
   gap: 40px;
   margin-bottom: 24px;
 }
 
 .kpi-value {
   font-size: 32px;
-  font-weight: 650;
+  font-weight: 700;
   letter-spacing: -0.03em;
   color: var(--text);
   line-height: 1.1;
@@ -642,9 +650,9 @@ button:disabled {
 
 .download-row {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1.5fr) 92px 150px 104px;
+  grid-template-columns: 42px minmax(0, 1.5fr) auto minmax(120px, 160px) auto;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   padding: 11px 12px;
   border-radius: var(--r-row);
   transition: background 140ms ease;
@@ -1288,7 +1296,6 @@ button:disabled {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  animation: detailEnter 280ms cubic-bezier(0.22, 1, 0.36, 1);
   --text: #ffffff;
   --muted: rgb(255 255 255 / 0.68);
   --muted-quiet: rgb(255 255 255 / 0.48);
@@ -1723,7 +1730,7 @@ button:disabled {
 }
 
 .track-row.no-check {
-  grid-template-columns: 44px minmax(0, 1.5fr) minmax(0, 1fr) 86px 54px 104px;
+  grid-template-columns: 42px minmax(0, 1.55fr) minmax(0, 0.85fr) auto 50px auto;
 }
 
 .download-error-msg {
@@ -1794,10 +1801,10 @@ button:disabled {
     display: none;
   }
   .track-row {
-    grid-template-columns: 24px 40px minmax(0, 1fr) 76px 96px;
+    grid-template-columns: 24px 40px minmax(0, 1fr) auto auto;
   }
   .track-row.no-check {
-    grid-template-columns: 40px minmax(0, 1fr) 76px 96px;
+    grid-template-columns: 40px minmax(0, 1fr) auto auto;
   }
   .track-album, .track-duration {
     display: none;
@@ -2903,180 +2910,6 @@ button:disabled {
 }
 
 /* ==========================================================================
-   Play Queue Popover (PlayBar & PlayDetailView)
-   ========================================================================== */
-.queue-popover-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.queue-popover-menu {
-  position: absolute;
-  bottom: calc(100% + 12px);
-  right: 0;
-  width: min(340px, 84vw);
-  max-height: 380px;
-  border-radius: 16px;
-  z-index: var(--z-dropdown);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.queue-popover-menu.bar {
-  background: var(--surface-glass-lens);
-  border: 1px solid var(--edge-specular);
-  box-shadow: var(--shadow-modal);
-  backdrop-filter: blur(28px) saturate(165%);
-  -webkit-backdrop-filter: blur(28px) saturate(165%);
-  color: var(--text);
-}
-
-.queue-popover-menu.detail {
-  right: -12px;
-  background: rgb(20 22 28 / 0.92);
-  border: 1px solid rgb(255 255 255 / 0.16);
-  box-shadow: 0 22px 54px rgb(0 0 0 / 0.56);
-  backdrop-filter: blur(28px) saturate(165%);
-  -webkit-backdrop-filter: blur(28px) saturate(165%);
-  color: rgb(255 255 255 / 0.94);
-}
-
-.queue-popover-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px 10px 14px;
-  border-bottom: 1px solid var(--line);
-}
-
-.queue-popover-menu.detail .queue-popover-head {
-  border-bottom-color: rgb(255 255 255 / 0.12);
-}
-
-.queue-popover-title-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
-
-.queue-popover-title {
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.queue-popover-count {
-  font-size: 11px;
-  opacity: 0.65;
-}
-
-.queue-popover-close {
-  width: 26px;
-  height: 26px;
-}
-
-.queue-popover-empty {
-  padding: 28px 16px;
-  text-align: center;
-  font-size: 12.5px;
-  opacity: 0.65;
-}
-
-.queue-popover-list {
-  display: flex;
-  flex-direction: column;
-  padding: 6px;
-  overflow-y: auto;
-  max-height: 320px;
-}
-
-.queue-popover-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 7px 8px;
-  border-radius: 10px;
-  text-align: left;
-  color: inherit;
-  transition: background 120ms ease;
-}
-
-.queue-popover-menu.bar .queue-popover-item:hover {
-  background: var(--surface-hover-row);
-}
-
-.queue-popover-menu.detail .queue-popover-item:hover {
-  background: rgb(255 255 255 / 0.10);
-}
-
-.queue-popover-item.active {
-  background: var(--selection-bg);
-}
-
-.queue-popover-menu.detail .queue-popover-item.active {
-  background: rgb(255 255 255 / 0.16);
-}
-
-.queue-item-cover {
-  position: relative;
-  width: 32px;
-  height: 32px;
-  border-radius: 7px;
-  overflow: hidden;
-  background: var(--subtle);
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-
-.queue-item-cover img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.queue-item-playing-badge {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: rgb(8 10 15 / 0.56);
-  color: #ffffff;
-}
-
-.queue-item-meta {
-  min-width: 0;
-  flex: 1;
-}
-
-.queue-item-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.queue-item-singer {
-  font-size: 11px;
-  opacity: 0.68;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.queue-item-dur {
-  font-size: 11px;
-  opacity: 0.6;
-  flex-shrink: 0;
-}
-
-/* ==========================================================================
    Settings Collapsible Advanced Sections & Badges
    ========================================================================== */
 .settings-advanced-stack {
@@ -3101,7 +2934,7 @@ button:disabled {
   cursor: pointer;
   list-style: none;
   font-size: 13.5px;
-  font-weight: 620;
+  font-weight: 600;
   color: var(--text);
   user-select: none;
   transition: background 140ms ease;
@@ -3134,8 +2967,7 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 18px;
-  padding: 4px 16px 18px;
-  border-top: 1px solid var(--line);
+  padding: 6px 16px 18px;
 }
 
 .experimental-badge {
@@ -3186,6 +3018,828 @@ button:disabled {
   margin-top: 10px;
 }
 
+/* ==========================================================================
+   v0.6.0 — Interactive Up Next Queue Drawer (1Product v3.1)
+   ========================================================================== */
+.queue-trigger-btn {
+  position: relative;
+}
 
+.queue-badge {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--r-pill);
+  background: var(--control-active);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  pointer-events: none;
+}
 
+.queue-drawer-layer {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-modal) + 40);
+  display: flex;
+  justify-content: flex-end;
+}
 
+.queue-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgb(0 0 0 / 0.36);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: queueBackdropFade 180ms ease;
+}
+
+.queue-drawer-layer.reduce-motion .queue-drawer-backdrop {
+  animation: none;
+}
+
+.queue-drawer {
+  position: relative;
+  z-index: 1;
+  width: min(416px, calc(100vw - 24px));
+  height: calc(100vh - 24px);
+  margin: 12px;
+  border-radius: var(--r-modal);
+  background: var(--surface-strong);
+  border: 1px solid var(--edge-glass);
+  box-shadow: var(--shadow-modal);
+  backdrop-filter: blur(28px) saturate(165%);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: queueDrawerSlideIn 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.queue-drawer.reduce-motion {
+  animation: none;
+}
+
+@keyframes queueBackdropFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes queueDrawerSlideIn {
+  from { opacity: 0; transform: translate3d(28px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+.queue-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 16px 18px 10px;
+  flex-shrink: 0;
+}
+
+.queue-drawer-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.queue-drawer-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.queue-count-pill {
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--status-bg);
+  color: var(--status-fg);
+}
+
+.queue-drawer-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.queue-clear-btn {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  gap: 5px;
+}
+
+.queue-clear-btn.active {
+  background: var(--selection-bg);
+  color: var(--selection-fg);
+}
+
+.queue-save-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 18px 10px;
+  flex-shrink: 0;
+}
+
+.queue-save-input {
+  flex: 1;
+  height: 34px;
+  font-size: 12.5px;
+}
+
+.queue-save-confirm {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.queue-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.queue-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 48px 20px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.queue-empty-state p {
+  margin: 0;
+}
+
+.queue-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.queue-section-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: -0.01em;
+}
+
+.queue-section-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted-quiet);
+}
+
+.queue-play-first-btn {
+  margin-left: auto;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+.queue-up-next-empty {
+  margin: 0;
+  padding: 10px 8px;
+  font-size: 12.5px;
+  color: var(--muted-quiet);
+  line-height: 1.45;
+}
+
+.queue-now-playing {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 14px;
+  background: var(--selection-bg);
+}
+
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background 130ms ease, opacity 130ms ease;
+}
+
+.queue-item:hover {
+  background: var(--surface-hover-row);
+}
+
+.queue-item.dragging {
+  opacity: 0.45;
+}
+
+.queue-item.drag-over {
+  background: var(--selection-bg);
+}
+
+.queue-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted-quiet);
+  cursor: grab;
+  flex-shrink: 0;
+}
+
+.queue-item-cover {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--subtle);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.queue-item-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.queue-item-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.queue-item-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.queue-item-sub {
+  margin-top: 1px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.queue-item-duration {
+  font-size: 11.5px;
+  color: var(--muted-quiet);
+  flex-shrink: 0;
+}
+
+.queue-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity 130ms ease;
+}
+
+.queue-item:hover .queue-item-actions,
+.queue-item:focus-within .queue-item-actions {
+  opacity: 1;
+}
+
+.queue-action-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.queue-action-btn.danger:hover,
+.restrained-danger:hover {
+  color: var(--destructive-hover-fg);
+  background: var(--status-warn-bg);
+}
+
+/* ==========================================================================
+   v0.6.0 — Personal Playlists, Modals, Audio Inspector & Shortcuts
+   ========================================================================== */
+.workbench-modal-card {
+  width: min(480px, 100%);
+}
+
+.playlist-inline-create {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.playlist-detail-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.playlist-top-utilities {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.playlist-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.playlist-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+
+.playlist-modal-create-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.playlist-modal-empty {
+  margin: 0;
+  padding: 16px 4px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.playlist-modal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.playlist-modal-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 12px;
+  text-align: left;
+  transition: background 140ms ease;
+}
+
+.playlist-modal-item:hover {
+  background: var(--surface-hover-row);
+}
+
+.inspector-track-heading {
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--subtle);
+}
+
+.inspector-track-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.inspector-track-sub {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.inspector-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.inspector-error {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  color: var(--error-fg);
+  font-size: 12.5px;
+}
+
+.inspector-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.inspector-cell {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.inspector-cell-wide {
+  grid-column: 1 / -1;
+}
+
+.inspector-cell dt {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.inspector-cell dd {
+  margin: 4px 0 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.inspector-filename {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.shortcuts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--subtle);
+}
+
+.shortcut-desc {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.shortcut-kbd {
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: var(--surface-strong);
+  border: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   v0.6.0 — Search Focal Stage History & Local Library Workbench
+   ========================================================================== */
+.focal-stage.with-history {
+  justify-content: flex-start;
+  padding-top: clamp(28px, 6vh, 64px);
+}
+
+.focal-history-block {
+  width: 100%;
+  max-width: var(--measure-focal);
+  margin-top: 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.focal-history-block.focal-history-wide {
+  max-width: var(--measure-list);
+  margin-top: 32px;
+}
+
+.focal-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.focal-history-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.focal-clear-btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.focal-search-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.focal-search-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--r-pill);
+  background: var(--surface-glass-pill);
+  border: 1px solid var(--pill-border);
+  transition: background 140ms ease;
+}
+
+.focal-search-pill:hover {
+  background: var(--pill-hover-bg);
+}
+
+.focal-search-pill-text {
+  padding: 5px 10px 5px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.focal-search-pill-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 2px;
+  border-radius: var(--r-pill);
+  color: var(--muted-quiet);
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.focal-search-pill-remove:hover {
+  color: var(--destructive-hover-fg);
+  background: var(--status-warn-bg);
+}
+
+.local-workbench-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.local-workbench-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.local-group-back {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  gap: 6px;
+}
+
+/* ==========================================================================
+   v0.6.0 — PlayDetail Lyric Stage Toolbar, Romanization, Speed & Sleep Timer
+   ========================================================================== */
+.sleep-active-pill {
+  color: var(--accent);
+}
+
+.detail-utility-row {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.detail-utility-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--r-pill);
+  font-size: 12px;
+  font-weight: 600;
+  color: rgb(255 255 255 / 0.76);
+  background: rgb(255 255 255 / 0.10);
+  border: 1px solid rgb(255 255 255 / 0.12);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: background 150ms ease, color 150ms ease;
+}
+
+.detail-utility-pill:hover {
+  background: rgb(255 255 255 / 0.18);
+  color: #ffffff;
+}
+
+.detail-utility-pill.active {
+  background: rgb(255 255 255 / 0.24);
+  color: #ffffff;
+}
+
+.detail-utility-count {
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: rgb(255 255 255 / 0.20);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.sleep-popover-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.sleep-popover-menu {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 184px;
+  padding: 6px;
+  border-radius: 16px;
+  background: rgb(18 22 32 / 0.94);
+  border: 1px solid rgb(255 255 255 / 0.16);
+  box-shadow: 0 22px 54px rgb(0 0 0 / 0.56);
+  backdrop-filter: blur(28px) saturate(165%);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+  z-index: var(--z-dropdown);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sleep-popover-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: rgb(255 255 255 / 0.86);
+  text-align: left;
+  transition: background 130ms ease, color 130ms ease;
+}
+
+.sleep-popover-item:hover {
+  background: rgb(255 255 255 / 0.12);
+  color: #ffffff;
+}
+
+.sleep-popover-item.active {
+  background: rgb(255 255 255 / 0.20);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.detail-lyric-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 78vh;
+}
+
+.detail-lyric-column .lyric-scroll {
+  flex: 1;
+  height: auto;
+}
+
+.lyric-stage-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 12px 6px;
+  flex-shrink: 0;
+}
+
+.lyric-tool-pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgb(255 255 255 / 0.62);
+  background: rgb(255 255 255 / 0.08);
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lyric-tool-pill:hover {
+  background: rgb(255 255 255 / 0.16);
+  color: #ffffff;
+}
+
+.lyric-tool-pill.active {
+  background: rgb(255 255 255 / 0.22);
+  color: #ffffff;
+}
+
+.lyric-offset-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-pill);
+  background: rgb(255 255 255 / 0.08);
+}
+
+.lyric-tool-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-pill);
+  display: grid;
+  place-items: center;
+  color: rgb(255 255 255 / 0.72);
+  background: rgb(255 255 255 / 0.08);
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.lyric-offset-group .lyric-tool-icon {
+  width: 22px;
+  height: 22px;
+  background: transparent;
+}
+
+.lyric-tool-icon:hover {
+  background: rgb(255 255 255 / 0.18);
+  color: #ffffff;
+}
+
+.lyric-offset-value {
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: rgb(255 255 255 / 0.64);
+}
+
+.lyric-offset-value.active {
+  color: #ffffff;
+}
+
+.lyric-roma {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 500;
+  margin-bottom: 3px;
+  color: rgb(255 255 255 / 0.50);
+  letter-spacing: 0.01em;
+}

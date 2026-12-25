@@ -207,8 +207,10 @@ describe('useAppStore', () => {
     vi.spyOn(api, 'playerCommand').mockResolvedValue(makeBootstrap().player);
     vi.spyOn(api, 'playTrack').mockResolvedValue(makeBootstrap().player);
     vi.spyOn(api, 'getPlayerQueue').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, SECOND_TRACK],
       queue: [SAMPLE_TRACK, SECOND_TRACK],
       queueIndex: 0,
+      queueLen: 2,
       playMode: 'listloop',
     });
     vi.spyOn(api, 'listLocalTracks').mockResolvedValue({ tracks: [] });
@@ -747,5 +749,177 @@ describe('useAppStore', () => {
     });
     expect(result.current.plugins).toHaveLength(1);
     expect(result.current.plugins[0].id).toBe('com.demo.plugin');
+  });
+
+  it('handles v0.6.0 queue mutations, personal playlists, mute memory, playback rate, EOT sleep timer, and keyboard shortcuts', async () => {
+    const playingSnap: PlayerSnapshot = {
+      ...makeBootstrap().player,
+      status: 'playing',
+      track: SAMPLE_TRACK,
+      streamUrl: '/api/stream/tok_v060',
+      duration: 269,
+      volume: 0.42,
+      queueIndex: 0,
+      queueLen: 1,
+    };
+
+    const playlistSummary = {
+      id: 'pl_test',
+      name: '深夜循环',
+      description: '',
+      coverUrl: SAMPLE_TRACK.picUrl ?? null,
+      trackCount: 2,
+      totalDurationSecs: 492,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(
+      makeBootstrap({
+        player: playingSnap,
+        searchHistory: ['周杰伦'],
+        history: [{ track: SAMPLE_TRACK, playCount: 2, lastPlayedAt: 1000 }],
+      }),
+    );
+    vi.spyOn(api, 'playerCommand').mockImplementation(async (action, extra) => ({
+      ...playingSnap,
+      status: action === 'pause' ? 'paused' : 'playing',
+      volume: extra?.volume ?? playingSnap.volume,
+      playMode: extra?.playMode ?? playingSnap.playMode,
+    }));
+    vi.spyOn(api, 'enqueueNext').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, SECOND_TRACK],
+      queue: [SAMPLE_TRACK, SECOND_TRACK],
+      queueIndex: 0,
+      queueLen: 2,
+      playMode: 'listloop',
+    });
+    vi.spyOn(api, 'reorderQueue').mockResolvedValue({
+      tracks: [SECOND_TRACK, SAMPLE_TRACK],
+      queue: [SECOND_TRACK, SAMPLE_TRACK],
+      queueIndex: 1,
+      queueLen: 2,
+      playMode: 'listloop',
+    });
+    vi.spyOn(api, 'clearQueue').mockResolvedValue({
+      tracks: [SAMPLE_TRACK],
+      queue: [SAMPLE_TRACK],
+      queueIndex: 0,
+      queueLen: 1,
+      playMode: 'listloop',
+    });
+    vi.spyOn(api, 'createPlaylist').mockResolvedValue({
+      playlist: { summary: playlistSummary, tracks: [SAMPLE_TRACK, SECOND_TRACK] },
+      playlists: [playlistSummary],
+    });
+    vi.spyOn(api, 'deletePlaylist').mockResolvedValue({
+      ok: true,
+      playlists: [],
+    });
+    vi.spyOn(api, 'listPlaylists').mockResolvedValue({ playlists: [playlistSummary] });
+    vi.spyOn(api, 'listHistory').mockResolvedValue({
+      entries: [{ track: SECOND_TRACK, playCount: 1, lastPlayedAt: 2000 }],
+    });
+
+    const { result } = renderHook(() => useAppStore());
+    await waitFor(() => expect(result.current.player.status).toBe('playing'));
+
+    expect(result.current.searchHistory).toEqual(['周杰伦']);
+    expect(result.current.history).toHaveLength(1);
+
+    // Enqueue Next & Reorder & Save Queue as Playlist
+    await act(async () => {
+      await result.current.enqueueNext(SECOND_TRACK);
+    });
+    expect(api.enqueueNext).toHaveBeenCalledWith([SECOND_TRACK]);
+    expect(result.current.queue).toHaveLength(2);
+
+    await act(async () => {
+      await result.current.reorderQueue(0, 1);
+    });
+    expect(result.current.queueIndex).toBe(1);
+
+    await act(async () => {
+      const savedOk = await result.current.saveQueueAsPlaylist('深夜循环', [
+        SAMPLE_TRACK,
+        SECOND_TRACK,
+      ]);
+      expect(savedOk).toBe(true);
+    });
+    expect(result.current.playlists).toHaveLength(1);
+    expect(result.current.playlists[0].name).toBe('深夜循环');
+
+    // SSE playlists_updated & history_updated
+    await act(async () => {
+      await result.current.deletePlaylist('pl_test');
+    });
+    expect(result.current.playlists).toHaveLength(0);
+
+    const es = MockEventSource.instances[0];
+    act(() => {
+      es.emit({ type: 'playlists_updated' });
+      es.emit({ type: 'history_updated' });
+    });
+    await waitFor(() => {
+      expect(result.current.playlists).toHaveLength(1);
+      expect(result.current.history[0].track.id).toBe(SECOND_TRACK.id);
+    });
+
+    // Mute remembers pre-mute volume (0.42) instead of resetting to 0.85
+    await act(async () => {
+      await result.current.toggleMute();
+    });
+    expect(result.current.player.volume).toBe(0);
+    await act(async () => {
+      await result.current.toggleMute();
+    });
+    expect(result.current.player.volume).toBeCloseTo(0.42);
+
+    // Playback speed cycles 1 -> 1.25 -> 1.5 -> 0.75 -> 1
+    act(() => {
+      result.current.cyclePlaybackRate();
+    });
+    expect(result.current.playbackRate).toBe(1.25);
+
+    // Keyboard shortcuts: U opens queue, ? opens shortcuts, Escape closes shortcuts -> queue -> detail in priority order
+    act(() => {
+      result.current.setDetailOpen(true);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'u' }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '?' }));
+    });
+    expect(result.current.detailOpen).toBe(true);
+    expect(result.current.queueOpen).toBe(true);
+    expect(result.current.shortcutsOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(result.current.shortcutsOpen).toBe(false);
+    expect(result.current.queueOpen).toBe(true);
+    expect(result.current.detailOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(result.current.queueOpen).toBe(false);
+    expect(result.current.detailOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(result.current.detailOpen).toBe(false);
+
+    // Sleep Timer 'eot' pauses at end of track instead of calling 'next'
+    vi.mocked(api.playerCommand).mockClear();
+    act(() => {
+      result.current.setSleepTimer('eot');
+    });
+    expect(result.current.sleepTimerMode).toBe('eot');
+    act(() => {
+      MockAudio.instances[0].dispatch('ended');
+    });
+    expect(result.current.sleepTimerMode).toBe('off');
+    expect(api.playerCommand).toHaveBeenCalledWith('pause');
+    expect(api.playerCommand).not.toHaveBeenCalledWith('next');
   });
 });

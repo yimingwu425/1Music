@@ -5,11 +5,13 @@ import {
   type AppSettings,
   type Appearance,
   type DownloadTask,
+  type PlayHistoryEntry,
   type PlayMode,
   type PlayStatus,
   type PlayerSnapshot,
   type PluginSummary,
   type Quality,
+  type QueueSnapshot,
   type ResolverConfig,
   type ServerEvent,
   type SourceScriptSummary,
@@ -17,6 +19,8 @@ import {
   type StreamingAccountStatus,
   type StreamingPlatform,
   type Track,
+  type UserPlaylistDetail,
+  type UserPlaylistSummary,
 } from '../api/client';
 import { translate, type Language, type TranslationKey } from '../i18n';
 import { audioReactiveEngine } from '../motion/audioReactive';
@@ -27,9 +31,13 @@ export type NavTab =
   | 'rankings'
   | 'search'
   | 'local'
+  | 'playlists'
   | 'downloads'
   | 'saved'
   | 'settings';
+
+export type SleepTimerMode = 'off' | 15 | 30 | 45 | 60 | 'eot';
+export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5] as const;
 
 export interface ToastItem {
   id: number;
@@ -137,11 +145,20 @@ export function useAppStore() {
   const [openApiUrl, setOpenApiUrl] = useState<string>('http://127.0.0.1:23330');
   const [openApiToken, setOpenApiToken] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [localProgress, setLocalProgress] = useState(0);
   const [localDuration, setLocalDuration] = useState(0);
   const [buffering, setBuffering] = useState(false);
   const [queue, setQueue] = useState<Track[]>([]);
+  const [queueIndex, setQueueIndex] = useState<number>(0);
+  const [playlists, setPlaylists] = useState<UserPlaylistSummary[]>([]);
+  const [history, setHistory] = useState<PlayHistoryEntry[]>([]);
+  const [searchHistory, setSearchHistory] = useState<string[]>([]);
+  const [playbackRate, setPlaybackRateState] = useState<number>(1);
+  const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
+  const [sleepTimerRemainingSecs, setSleepTimerRemainingSecs] = useState<number | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastStreamUrlRef = useRef<string | null>(null);
@@ -150,6 +167,11 @@ export function useAppStore() {
   const toastSeqRef = useRef(1);
   const langRef = useRef<Language>('zh-CN');
   const playerStatusRef = useRef<PlayStatus>(DEFAULT_PLAYER.status);
+  const playerVolumeRef = useRef<number>(DEFAULT_PLAYER.volume);
+  const preMuteVolumeRef = useRef<number>(DEFAULT_PLAYER.volume);
+  const playbackRateRef = useRef<number>(1);
+  const sleepTimerModeRef = useRef<SleepTimerMode>('off');
+  const sleepTimerEndsAtRef = useRef<number | null>(null);
   const settingsDownloadDirRef = useRef<string>(DEFAULT_SETTINGS.downloadDir);
   const pendingSeekRef = useRef<number | null>(null);
   const isScrubbingRef = useRef<boolean>(false);
@@ -184,10 +206,51 @@ export function useAppStore() {
     }, tone === 'error' ? 4500 : 2600);
   }, []);
 
+  const applyQueueSnapshot = useCallback((snap: QueueSnapshot) => {
+    const list = snap.tracks ?? snap.queue ?? [];
+    const nextIdx = snap.queueIndex ?? 0;
+    const nextLen = snap.queueLen ?? list.length;
+    setQueue(list);
+    setQueueIndex(nextIdx);
+    setPlayer((prev) => ({
+      ...prev,
+      queueIndex: nextIdx,
+      queueLen: nextLen,
+      playMode: snap.playMode ?? prev.playMode,
+    }));
+  }, []);
+
   const refreshSaved = useCallback(async () => {
     try {
       const res = await api.listSaved();
       setSaved(res.tracks);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshPlaylists = useCallback(async () => {
+    try {
+      const res = await api.listPlaylists();
+      setPlaylists(res.playlists);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshHistory = useCallback(async () => {
+    try {
+      const res = await api.listHistory();
+      setHistory(res.entries);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshSearchHistory = useCallback(async () => {
+    try {
+      const res = await api.listSearchHistory();
+      setSearchHistory(res.queries);
     } catch {
       // ignore
     }
@@ -233,7 +296,9 @@ export function useAppStore() {
   const refreshQueue = useCallback(async () => {
     try {
       const res = await api.getPlayerQueue();
-      setQueue(res.queue);
+      const list = res.tracks ?? res.queue ?? [];
+      setQueue(list);
+      setQueueIndex(res.queueIndex ?? 0);
     } catch {
       // ignore
     }
@@ -279,12 +344,23 @@ export function useAppStore() {
         setTab((cur) => (cur === 'search' ? 'library' : cur));
       }
       setSaved(data.saved);
+      if (data.playlists) setPlaylists(data.playlists);
+      if (data.history) setHistory(data.history);
+      if (data.searchHistory) setSearchHistory(data.searchHistory);
       completedDownloadIdsRef.current = new Set(
         data.downloads.filter((d) => d.status === 'completed').map((d) => d.id),
       );
       setDownloads(data.downloads);
       playerStatusRef.current = data.player.status;
+      playerVolumeRef.current = data.player.volume;
+      if (data.player.volume > 0.01) {
+        preMuteVolumeRef.current = data.player.volume;
+      }
       setPlayer(data.player);
+      setQueueIndex(data.queue?.queueIndex ?? data.player.queueIndex ?? 0);
+      if (data.queue) {
+        setQueue(data.queue.tracks ?? data.queue.queue ?? []);
+      }
       setLocalProgress(data.player.progress || 0);
       setLocalDuration(data.player.duration || 0);
       setSources(data.sources);
@@ -316,7 +392,9 @@ export function useAppStore() {
           if (cancelled) return;
           applyBootstrap(data);
           void refreshLocalTracks(false);
-          void refreshQueue();
+          if (!data.queue) {
+            void refreshQueue();
+          }
           return;
         } catch {
           // core still starting; retry with backoff
@@ -344,7 +422,12 @@ export function useAppStore() {
           case 'player': {
             const snap = event.payload;
             playerStatusRef.current = snap.status;
+            playerVolumeRef.current = snap.volume;
+            if (snap.volume > 0.01) {
+              preMuteVolumeRef.current = snap.volume;
+            }
             setPlayer(snap);
+            setQueueIndex(snap.queueIndex);
             if (snap.status === 'failed' && snap.failure) {
               const sig = `${snap.track?.id ?? ''}:${snap.failure.code}:${snap.failure.attempts.length}`;
               if (sig !== lastFailureIdRef.current) {
@@ -379,6 +462,15 @@ export function useAppStore() {
           }
           case 'saved_updated':
             void refreshSaved();
+            break;
+          case 'queue_updated':
+            void refreshQueue();
+            break;
+          case 'playlists_updated':
+            void refreshPlaylists();
+            break;
+          case 'history_updated':
+            void refreshHistory();
             break;
           case 'settings': {
             const merged: AppSettings = { ...DEFAULT_SETTINGS, ...event.payload };
@@ -433,6 +525,8 @@ export function useAppStore() {
   }, [
     pushToast,
     refreshSaved,
+    refreshPlaylists,
+    refreshHistory,
     refreshResolvers,
     refreshPlugins,
     refreshSourcesList,
@@ -448,7 +542,10 @@ export function useAppStore() {
     api
       .getPlayerQueue()
       .then((res) => {
-        if (!cancelled) setQueue(res.queue);
+        if (!cancelled) {
+          setQueue(res.tracks ?? res.queue ?? []);
+          setQueueIndex(res.queueIndex ?? 0);
+        }
       })
       .catch(() => {
         // ignore
@@ -468,12 +565,55 @@ export function useAppStore() {
     };
   }, []);
 
+  // Timed Sleep Timer countdown & 3-second gentle volume fade-out
+  useEffect(() => {
+    if (typeof sleepTimerMode !== 'number') return;
+    const tick = () => {
+      const endsAt = sleepTimerEndsAtRef.current;
+      if (!endsAt) return;
+      const remMs = endsAt - Date.now();
+      if (remMs <= 0) {
+        sleepTimerModeRef.current = 'off';
+        sleepTimerEndsAtRef.current = null;
+        setSleepTimerMode('off');
+        setSleepTimerRemainingSecs(null);
+        const audio = audioRef.current;
+        if (audio) {
+          audio.pause();
+          audio.volume = playerVolumeRef.current;
+        }
+        playerStatusRef.current = 'paused';
+        setPlayer((p) => (p.status === 'playing' ? { ...p, status: 'paused' } : p));
+        void api.playerCommand('pause').catch(() => {});
+        pushToast(translate(langRef.current, 'sleepTimer.completedToast'));
+      } else {
+        setSleepTimerRemainingSecs(Math.ceil(remMs / 1000));
+        if (remMs <= 3000 && audioRef.current && !audioRef.current.paused) {
+          audioRef.current.volume = playerVolumeRef.current * Math.max(0.05, remMs / 3000);
+        }
+      }
+    };
+    const timerId = window.setInterval(tick, 500);
+    return () => window.clearInterval(timerId);
+  }, [sleepTimerMode, pushToast]);
+
   // HTMLAudioElement lifecycle & native OS audio event sync (without Web Audio hijacking)
   useEffect(() => {
     const audio = new Audio();
     audio.preload = 'auto';
     audioRef.current = audio;
     audioReactiveEngine.attach(audio);
+
+    const applyPlaybackRate = () => {
+      try {
+        audio.playbackRate = playbackRateRef.current;
+        if ('preservesPitch' in audio) {
+          audio.preservesPitch = true;
+        }
+      } catch {
+        // ignore unsupported browser playbackRate edge cases
+      }
+    };
 
     const onTimeUpdate = () => {
       const cur = audio.currentTime || 0;
@@ -490,6 +630,7 @@ export function useAppStore() {
     };
 
     const onLoadedMetadata = () => {
+      applyPlaybackRate();
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setLocalDuration(audio.duration);
       }
@@ -506,6 +647,7 @@ export function useAppStore() {
     };
 
     const onPlay = () => {
+      applyPlaybackRate();
       const wasProgrammatic = programmaticPlayRef.current;
       programmaticPlayRef.current = false;
       if (!wasProgrammatic && lastStreamUrlRef.current && playerStatusRef.current === 'paused') {
@@ -554,6 +696,17 @@ export function useAppStore() {
 
     const onEnded = () => {
       setBuffering(false);
+      if (sleepTimerModeRef.current === 'eot') {
+        sleepTimerModeRef.current = 'off';
+        sleepTimerEndsAtRef.current = null;
+        setSleepTimerMode('off');
+        setSleepTimerRemainingSecs(null);
+        playerStatusRef.current = 'paused';
+        setPlayer((p) => ({ ...p, status: 'paused' }));
+        void api.playerCommand('pause').catch(() => {});
+        pushToast(translate(langRef.current, 'sleepTimer.completedToast'));
+        return;
+      }
       void api.playerCommand('next').catch(() => {});
     };
 
@@ -598,7 +751,7 @@ export function useAppStore() {
       audio.removeEventListener('error', onError);
       audioReactiveEngine.dispose();
     };
-  }, []);
+  }, [pushToast]);
 
   // Synchronize PlayerSnapshot -> HTMLAudioElement & MediaSession
   useEffect(() => {
@@ -606,6 +759,7 @@ export function useAppStore() {
     if (!audio) return;
 
     playerStatusRef.current = player.status;
+    playerVolumeRef.current = player.volume;
     audio.volume = player.volume;
 
     const playAudioSafely = (streamUrl: string | null) => {
@@ -723,6 +877,7 @@ export function useAppStore() {
         const snap = await api.playTrack(track, nextQueue);
         playerStatusRef.current = snap.status;
         setPlayer(snap);
+        setQueueIndex(snap.queueIndex);
       } catch (err) {
         pushToast(String(err), 'error');
       }
@@ -730,11 +885,336 @@ export function useAppStore() {
     [pushToast],
   );
 
+  const shufflePlayTracks = useCallback(
+    async (tracks: Track[]) => {
+      if (tracks.length === 0) return;
+      try {
+        await api.playerCommand('mode', { playMode: 'shuffle' });
+      } catch {
+        // best-effort mode switch before playTrack
+      }
+      const startIdx = Math.floor(Math.random() * tracks.length);
+      await playTrack(tracks[startIdx], tracks);
+    },
+    [playTrack],
+  );
+
   const jumpQueueTrack = useCallback(
     async (track: Track) => {
       await playTrack(track);
     },
     [playTrack],
+  );
+
+  const jumpToQueueIndex = useCallback(
+    async (index: number) => {
+      lastFailureIdRef.current = '';
+      audioReactiveEngine.resumeIfSuspended();
+      try {
+        const snap = await api.jumpQueue(index);
+        playerStatusRef.current = snap.status;
+        setPlayer(snap);
+        setQueueIndex(snap.queueIndex);
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const enqueueNext = useCallback(
+    async (trackOrTracks: Track | Track[]) => {
+      const list = Array.isArray(trackOrTracks) ? trackOrTracks : [trackOrTracks];
+      if (list.length === 0) return;
+      try {
+        const snap = await api.enqueueNext(list);
+        applyQueueSnapshot(snap);
+        const label = list.length === 1 ? list[0].name : `${list.length}`;
+        pushToast(t('track.addedPlayNextToast', { name: label }));
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [applyQueueSnapshot, pushToast, t],
+  );
+
+  const appendToQueue = useCallback(
+    async (trackOrTracks: Track | Track[]) => {
+      const list = Array.isArray(trackOrTracks) ? trackOrTracks : [trackOrTracks];
+      if (list.length === 0) return;
+      try {
+        const snap = await api.appendQueue(list);
+        applyQueueSnapshot(snap);
+        const label = list.length === 1 ? list[0].name : `${list.length}`;
+        pushToast(t('track.addedToQueueToast', { name: label }));
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [applyQueueSnapshot, pushToast, t],
+  );
+
+  const reorderQueue = useCallback(
+    async (fromIndex: number, toIndex: number) => {
+      try {
+        const snap = await api.reorderQueue(fromIndex, toIndex);
+        applyQueueSnapshot(snap);
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [applyQueueSnapshot, pushToast],
+  );
+
+  const removeQueueItem = useCallback(
+    async (index: number) => {
+      try {
+        const snap = await api.removeQueueItem(index);
+        applyQueueSnapshot(snap);
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [applyQueueSnapshot, pushToast],
+  );
+
+  const clearQueue = useCallback(async () => {
+    try {
+      const snap = await api.clearQueue();
+      applyQueueSnapshot(snap);
+      pushToast(t('queue.clearedToast'));
+    } catch (err) {
+      pushToast(String(err), 'error');
+    }
+  }, [applyQueueSnapshot, pushToast, t]);
+
+  const saveQueueAsPlaylist = useCallback(
+    async (name: string, tracksToSave: Track[]): Promise<boolean> => {
+      try {
+        const res = await api.createPlaylist(name, '', tracksToSave);
+        setPlaylists(res.playlists);
+        pushToast(t('queue.savedAsPlaylistToast', { name: res.playlist.summary.name }));
+        return true;
+      } catch (err) {
+        pushToast(String(err), 'error');
+        return false;
+      }
+    },
+    [pushToast, t],
+  );
+
+  const createPlaylist = useCallback(
+    async (name: string, initialTracks: Track[] = []): Promise<UserPlaylistDetail | null> => {
+      try {
+        const res = await api.createPlaylist(name, '', initialTracks);
+        setPlaylists(res.playlists);
+        pushToast(
+          initialTracks.length > 0
+            ? t('playlists.addedTracksToast', { name: res.playlist.summary.name })
+            : t('playlists.createdToast', { name: res.playlist.summary.name }),
+        );
+        return res.playlist;
+      } catch (err) {
+        pushToast(String(err), 'error');
+        return null;
+      }
+    },
+    [pushToast, t],
+  );
+
+  const renamePlaylist = useCallback(
+    async (id: string, name: string): Promise<UserPlaylistDetail | null> => {
+      try {
+        const res = await api.updatePlaylist(id, { name });
+        setPlaylists(res.playlists);
+        pushToast(t('playlists.renamedToast', { name: res.playlist.summary.name }));
+        return res.playlist;
+      } catch (err) {
+        pushToast(String(err), 'error');
+        return null;
+      }
+    },
+    [pushToast, t],
+  );
+
+  const deletePlaylist = useCallback(
+    async (id: string): Promise<boolean> => {
+      try {
+        const res = await api.deletePlaylist(id);
+        setPlaylists(res.playlists);
+        pushToast(t('playlists.deletedToast'));
+        return true;
+      } catch (err) {
+        pushToast(String(err), 'error');
+        return false;
+      }
+    },
+    [pushToast, t],
+  );
+
+  const addTracksToPlaylist = useCallback(
+    async (id: string, tracksToAdd: Track[]): Promise<UserPlaylistDetail | null> => {
+      try {
+        const res = await api.addPlaylistTracks(id, tracksToAdd);
+        setPlaylists(res.playlists);
+        pushToast(t('playlists.addedTracksToast', { name: res.playlist.summary.name }));
+        return res.playlist;
+      } catch (err) {
+        pushToast(String(err), 'error');
+        return null;
+      }
+    },
+    [pushToast, t],
+  );
+
+  const reorderPlaylistTrack = useCallback(
+    async (
+      id: string,
+      fromIndex: number,
+      toIndex: number,
+    ): Promise<UserPlaylistDetail | null> => {
+      try {
+        const res = await api.reorderPlaylistTracks(id, fromIndex, toIndex);
+        setPlaylists(res.playlists);
+        return res.playlist;
+      } catch (err) {
+        pushToast(String(err), 'error');
+        return null;
+      }
+    },
+    [pushToast],
+  );
+
+  const removePlaylistTrack = useCallback(
+    async (id: string, index: number): Promise<UserPlaylistDetail | null> => {
+      try {
+        const res = await api.removePlaylistTrack(id, index);
+        setPlaylists(res.playlists);
+        return res.playlist;
+      } catch (err) {
+        pushToast(String(err), 'error');
+        return null;
+      }
+    },
+    [pushToast],
+  );
+
+  const exportPlaylist = useCallback(
+    async (id: string, format: 'm3u8' | 'json'): Promise<void> => {
+      try {
+        const res = await api.exportPlaylist(id, format);
+        const blob = new Blob([res.content], { type: res.mimeType });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = res.filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        pushToast(t('playlists.exportedToast', { filename: res.filename }));
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast, t],
+  );
+
+  const importPlaylist = useCallback(
+    async (filename: string, content: string): Promise<UserPlaylistDetail | null> => {
+      try {
+        const res = await api.importPlaylist(filename, content);
+        setPlaylists(res.playlists);
+        pushToast(
+          t('playlists.importedToast', {
+            name: res.playlist.summary.name,
+            n: res.playlist.tracks.length,
+          }),
+        );
+        return res.playlist;
+      } catch (err) {
+        pushToast(String(err), 'error');
+        return null;
+      }
+    },
+    [pushToast, t],
+  );
+
+  const clearHistory = useCallback(async () => {
+    try {
+      const res = await api.clearHistory();
+      setHistory(res.entries);
+    } catch (err) {
+      pushToast(String(err), 'error');
+    }
+  }, [pushToast]);
+
+  const removeSearchQuery = useCallback(async (query: string) => {
+    try {
+      const res = await api.removeSearchHistory(query);
+      setSearchHistory(res.queries);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const clearSearchHistory = useCallback(async () => {
+    try {
+      const res = await api.clearSearchHistory();
+      setSearchHistory(res.queries);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const cyclePlaybackRate = useCallback(() => {
+    const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]);
+    const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
+    playbackRateRef.current = next;
+    setPlaybackRateState(next);
+    if (audioRef.current) {
+      try {
+        audioRef.current.playbackRate = next;
+        if ('preservesPitch' in audioRef.current) {
+          audioRef.current.preservesPitch = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, [playbackRate]);
+
+  const setSleepTimer = useCallback(
+    (mode: SleepTimerMode) => {
+      sleepTimerModeRef.current = mode;
+      setSleepTimerMode(mode);
+      if (mode === 'off') {
+        sleepTimerEndsAtRef.current = null;
+        setSleepTimerRemainingSecs(null);
+        if (audioRef.current) {
+          audioRef.current.volume = playerVolumeRef.current;
+        }
+        pushToast(t('sleepTimer.cancelledToast'));
+      } else if (mode === 'eot') {
+        sleepTimerEndsAtRef.current = null;
+        setSleepTimerRemainingSecs(null);
+        pushToast(t('sleepTimer.startedToast', { label: t('sleepTimer.endOfTrackShort') }));
+      } else {
+        const secs = mode * 60;
+        sleepTimerEndsAtRef.current = Date.now() + secs * 1000;
+        setSleepTimerRemainingSecs(secs);
+        const key: TranslationKey =
+          mode === 15
+            ? 'sleepTimer.min15'
+            : mode === 30
+              ? 'sleepTimer.min30'
+              : mode === 45
+                ? 'sleepTimer.min45'
+                : 'sleepTimer.min60';
+        pushToast(t('sleepTimer.startedToast', { label: t(key) }));
+      }
+    },
+    [pushToast, t],
   );
 
   const setPlayMode = useCallback(
@@ -751,55 +1231,22 @@ export function useAppStore() {
   );
 
   const togglePlayPause = useCallback(async () => {
-    if (!player.track) return;
+    if (!player.track && queue.length === 0) return;
     audioReactiveEngine.resumeIfSuspended();
     try {
       if (player.status === 'failed') {
-        await api.playerCommand('retry');
+        const snap = await api.playerCommand('retry');
+        playerStatusRef.current = snap.status;
+        setPlayer(snap);
         return;
       }
-      await api.playerCommand(player.status === 'playing' ? 'pause' : 'play');
+      const snap = await api.playerCommand(player.status === 'playing' ? 'pause' : 'play');
+      playerStatusRef.current = snap.status;
+      setPlayer(snap);
     } catch (err) {
       pushToast(String(err), 'error');
     }
-  }, [player.status, player.track, pushToast]);
-
-  // Global keyboard shortcuts (Esc fallback closes PlayDetail when unhandled; Space toggles play)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && detailOpen && !e.defaultPrevented) {
-        setDetailOpen(false);
-        return;
-      }
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      const role = target?.getAttribute?.('role');
-      if (
-        tag === 'INPUT' ||
-        tag === 'TEXTAREA' ||
-        tag === 'SELECT' ||
-        tag === 'BUTTON' ||
-        tag === 'A' ||
-        tag === 'SUMMARY' ||
-        role === 'button' ||
-        role === 'slider' ||
-        role === 'tab' ||
-        role === 'switch' ||
-        role === 'checkbox' ||
-        role === 'menuitemradio' ||
-        target?.isContentEditable ||
-        Boolean(target?.closest?.('[role="button"], [role="slider"]'))
-      ) {
-        return;
-      }
-      if (e.code === 'Space' && player.track && !e.defaultPrevented) {
-        e.preventDefault();
-        void togglePlayPause();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [detailOpen, player.track, togglePlayPause]);
+  }, [player.status, player.track, queue.length, pushToast]);
 
   const setScrubbing = useCallback((dragging: boolean) => {
     isScrubbingRef.current = dragging;
@@ -822,6 +1269,10 @@ export function useAppStore() {
 
   const setVolume = useCallback(async (vol: number) => {
     const clamped = Math.max(0, Math.min(1, vol));
+    playerVolumeRef.current = clamped;
+    if (clamped > 0.01) {
+      preMuteVolumeRef.current = clamped;
+    }
     if (audioRef.current) audioRef.current.volume = clamped;
     setPlayer((p) => ({ ...p, volume: clamped }));
 
@@ -851,6 +1302,16 @@ export function useAppStore() {
     }
   }, []);
 
+  const toggleMute = useCallback(async () => {
+    if (player.volume > 0.01) {
+      preMuteVolumeRef.current = player.volume;
+      await setVolume(0);
+    } else {
+      const restored = preMuteVolumeRef.current > 0.01 ? preMuteVolumeRef.current : 0.85;
+      await setVolume(restored);
+    }
+  }, [player.volume, setVolume]);
+
   const toggleSaveTrack = useCallback(
     async (track: Track) => {
       const exists = saved.some((x) => x.id === track.id);
@@ -870,6 +1331,126 @@ export function useAppStore() {
     },
     [saved, pushToast, t],
   );
+
+  // Global keyboard shortcuts (Esc fallback closes stacked overlays; Space/Arrows/U/L/M/S/R/F/?)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+          return;
+        }
+        if (queueOpen) {
+          setQueueOpen(false);
+          return;
+        }
+        if (detailOpen) {
+          setDetailOpen(false);
+          return;
+        }
+      }
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const role = target?.getAttribute?.('role');
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        tag === 'BUTTON' ||
+        tag === 'A' ||
+        tag === 'SUMMARY' ||
+        role === 'button' ||
+        role === 'slider' ||
+        role === 'tab' ||
+        role === 'switch' ||
+        role === 'checkbox' ||
+        role === 'menuitemradio' ||
+        target?.isContentEditable ||
+        Boolean(target?.closest?.('[role="button"], [role="slider"]'))
+      ) {
+        return;
+      }
+
+      if (e.code === 'Space' && (player.track || queue.length > 0)) {
+        e.preventDefault();
+        void togglePlayPause();
+        return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        if (e.shiftKey) {
+          e.preventDefault();
+          audioReactiveEngine.resumeIfSuspended();
+          void api.playerCommand('prev').catch(() => {});
+        } else if (player.track) {
+          e.preventDefault();
+          void seekTo(Math.max(0, localProgress - 5));
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowRight') {
+        if (e.shiftKey) {
+          e.preventDefault();
+          audioReactiveEngine.resumeIfSuspended();
+          void api.playerCommand('next').catch(() => {});
+        } else if (player.track) {
+          e.preventDefault();
+          const dur = localDuration || player.duration || 0;
+          const nextPos = dur > 0 ? Math.min(dur, localProgress + 5) : localProgress + 5;
+          void seekTo(nextPos);
+        }
+        return;
+      }
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+
+      if (e.shiftKey) return;
+      const lower = e.key.toLowerCase();
+      if (lower === 'm') {
+        e.preventDefault();
+        void toggleMute();
+      } else if (lower === 'u') {
+        e.preventDefault();
+        setQueueOpen((v) => !v);
+      } else if (lower === 'l' && player.track) {
+        e.preventDefault();
+        setDetailOpen((v) => !v);
+      } else if (lower === 's') {
+        e.preventDefault();
+        void setPlayMode(player.playMode === 'shuffle' ? 'listloop' : 'shuffle');
+      } else if (lower === 'r') {
+        e.preventDefault();
+        void setPlayMode(player.playMode === 'singleloop' ? 'listloop' : 'singleloop');
+      } else if (lower === 'f' && player.track) {
+        e.preventDefault();
+        void toggleSaveTrack(player.track);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    detailOpen,
+    queueOpen,
+    shortcutsOpen,
+    player.track,
+    player.playMode,
+    player.duration,
+    queue.length,
+    localProgress,
+    localDuration,
+    togglePlayPause,
+    seekTo,
+    toggleMute,
+    setPlayMode,
+    toggleSaveTrack,
+  ]);
 
   const enqueueDownloads = useCallback(
     async (tracks: Track[], qualityOverride?: Quality) => {
@@ -1096,7 +1677,6 @@ export function useAppStore() {
     [pushToast, t],
   );
 
-  const effectiveQueue = player.queueLen > 0 || player.track ? queue : [];
   const effectiveBuffering = buffering && player.status === 'playing';
 
   return {
@@ -1111,6 +1691,23 @@ export function useAppStore() {
     saved,
     savedIds,
     toggleSaveTrack,
+    playlists,
+    refreshPlaylists,
+    createPlaylist,
+    renamePlaylist,
+    deletePlaylist,
+    addTracksToPlaylist,
+    reorderPlaylistTrack,
+    removePlaylistTrack,
+    exportPlaylist,
+    importPlaylist,
+    history,
+    refreshHistory,
+    clearHistory,
+    searchHistory,
+    refreshSearchHistory,
+    removeSearchQuery,
+    clearSearchHistory,
     downloads,
     enqueueDownloads,
     localTracks,
@@ -1118,17 +1715,36 @@ export function useAppStore() {
     refreshLocalTracks,
     player,
     buffering: effectiveBuffering,
-    queue: effectiveQueue,
+    queue,
+    queueIndex,
+    queueOpen,
+    setQueueOpen,
     refreshQueue,
+    enqueueNext,
+    appendToQueue,
+    reorderQueue,
+    removeQueueItem,
+    clearQueue,
+    jumpToQueueIndex,
+    saveQueueAsPlaylist,
     localProgress,
     localDuration: localDuration || player.duration || 0,
     playTrack,
+    shufflePlayTracks,
     jumpQueueTrack,
     setPlayMode,
     togglePlayPause,
     setScrubbing,
     seekTo,
     setVolume,
+    toggleMute,
+    playbackRate,
+    cyclePlaybackRate,
+    sleepTimerMode,
+    sleepTimerRemainingSecs,
+    setSleepTimer,
+    shortcutsOpen,
+    setShortcutsOpen,
     sources,
     sourceList,
     resyncSources,

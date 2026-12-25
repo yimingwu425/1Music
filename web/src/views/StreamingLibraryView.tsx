@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Disc3,
+  FolderPlus,
   Heart,
+  ListEnd,
+  ListPlus,
   Loader2,
   LogIn,
   LogOut,
@@ -36,6 +39,9 @@ interface StreamingLibraryViewProps {
   onLogout: (platform: StreamingPlatform) => Promise<void>;
   onOpenCollection: (collection: CollectionSummary, sharedKey: string) => void;
   onPlay: (track: Track, queue: Track[]) => void;
+  onPlayNext?: (track: Track) => void;
+  onAddToQueue?: (track: Track) => void;
+  onAddToPlaylist?: (tracks: Track[]) => void;
   onToggleSave: (track: Track) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
@@ -49,6 +55,9 @@ export function StreamingLibraryView({
   onLogout,
   onOpenCollection,
   onPlay,
+  onPlayNext,
+  onAddToQueue,
+  onAddToPlaylist,
   onToggleSave,
   t,
 }: StreamingLibraryViewProps) {
@@ -242,32 +251,17 @@ export function StreamingLibraryView({
       </div>
 
       {!anyLoggedIn ? (
-        <LiquidGlassSurface
-          enabled={liquidGlassEnabled}
-          variant="card"
-          interactive={false}
-          className="empty-stage"
-        >
+        <div className="empty-stage">
           <Disc3 size={34} strokeWidth={1.4} />
           <p>{t('streaming.emptyLibrary')}</p>
-        </LiquidGlassSurface>
+        </div>
       ) : loading ? (
-        <LiquidGlassSurface
-          enabled={liquidGlassEnabled}
-          variant="card"
-          interactive={false}
-          className="empty-stage"
-        >
+        <div className="empty-stage">
           <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
           <p>{t('discover.loading')}</p>
-        </LiquidGlassSurface>
+        </div>
       ) : failed || (playlists.length === 0 && dailySongs.length === 0) ? (
-        <LiquidGlassSurface
-          enabled={liquidGlassEnabled}
-          variant="card"
-          interactive={false}
-          className="empty-stage"
-        >
+        <div className="empty-stage">
           <Disc3 size={34} strokeWidth={1.4} />
           <p>{failed ? t('discover.empty') : t('streaming.emptyLibraryLoaded')}</p>
           <button
@@ -277,7 +271,7 @@ export function StreamingLibraryView({
           >
             {t('player.retry')}
           </button>
-        </LiquidGlassSurface>
+        </div>
       ) : (
         <div className="discover-sections">
           {dailySongs.length > 0 && (
@@ -341,6 +335,39 @@ export function StreamingLibraryView({
                         >
                           <Play size={15} strokeWidth={1.9} />
                         </button>
+                        {onPlayNext && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => onPlayNext(track)}
+                            title={t('track.playNext')}
+                            aria-label={t('track.playNext')}
+                          >
+                            <ListPlus size={15} strokeWidth={1.8} />
+                          </button>
+                        )}
+                        {onAddToQueue && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => onAddToQueue(track)}
+                            title={t('track.addToQueue')}
+                            aria-label={t('track.addToQueue')}
+                          >
+                            <ListEnd size={15} strokeWidth={1.8} />
+                          </button>
+                        )}
+                        {onAddToPlaylist && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => onAddToPlaylist([track])}
+                            title={t('track.addToPlaylist')}
+                            aria-label={t('track.addToPlaylist')}
+                          >
+                            <FolderPlus size={15} strokeWidth={1.75} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className={`icon-btn${isSaved ? ' active' : ''}`}

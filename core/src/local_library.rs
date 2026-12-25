@@ -1,5 +1,6 @@
 use crate::models::{
-    format_play_time, format_size, LyricBundle, Platform, Quality, QualityInfo, Track,
+    format_play_time, format_size, LocalAudioInspection, LyricBundle, Platform, Quality,
+    QualityInfo, Track,
 };
 use crate::storage::Storage;
 use crate::sync_util::RwLockExt;
@@ -135,6 +136,101 @@ impl LocalLibrary {
             .map(|m| m.as_str().to_string())
             .unwrap_or_else(|| "image/jpeg".to_string());
         Some((pic.data().to_vec(), mime))
+    }
+
+    pub fn inspect_audio(&self, id: &str) -> Option<LocalAudioInspection> {
+        let path = self.get_path(id)?;
+        let track = self
+            .index
+            .read_or_recover()
+            .entries
+            .get(id)
+            .map(|e| e.track.clone());
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("audio")
+            .to_ascii_uppercase();
+        let file_size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+        let mut format = ext;
+        let mut duration_secs = track.as_ref().map(|t| t.duration_secs).unwrap_or(0.0);
+        let mut sample_rate_hz = None;
+        let mut bit_depth = None;
+        let mut channels = None;
+        let mut overall_bitrate_kbps = None;
+        let mut audio_bitrate_kbps = None;
+        let mut has_cover = false;
+        let mut cover_mime = None;
+        let mut lyric_lines = 0usize;
+        let mut title = track.as_ref().map(|t| t.name.clone()).unwrap_or_default();
+        let mut artist = track.as_ref().map(|t| t.singer.clone()).unwrap_or_default();
+        let mut album = track
+            .as_ref()
+            .map(|t| t.album_name.clone())
+            .unwrap_or_default();
+
+        if let Ok(probe) = Probe::open(&path) {
+            if let Some(ft) = probe.file_type() {
+                format = format!("{ft:?}").to_ascii_uppercase();
+            }
+            if let Ok(tagged) = probe.read() {
+                let props = tagged.properties();
+                let dur = props.duration().as_secs_f64();
+                if dur > 0.0 {
+                    duration_secs = dur;
+                }
+                sample_rate_hz = props.sample_rate();
+                bit_depth = props.bit_depth();
+                channels = props.channels();
+                overall_bitrate_kbps = props.overall_bitrate();
+                audio_bitrate_kbps = props.audio_bitrate();
+
+                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                    if let Some(t) = tag.title().filter(|s| !s.trim().is_empty()) {
+                        title = t.into_owned();
+                    }
+                    if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) {
+                        artist = a.into_owned();
+                    }
+                    if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
+                        album = al.into_owned();
+                    }
+                    if let Some(pic) = tag.pictures().first() {
+                        has_cover = true;
+                        cover_mime = pic.mime_type().map(|m| m.as_str().to_string());
+                    }
+                    if let Some(lrc) = tag.get_string(&ItemKey::Lyrics) {
+                        lyric_lines = lrc.lines().map(str::trim).filter(|l| !l.is_empty()).count();
+                    }
+                }
+            }
+        }
+
+        Some(LocalAudioInspection {
+            id: id.to_string(),
+            file_name,
+            format,
+            file_size_bytes,
+            duration_secs,
+            sample_rate_hz,
+            bit_depth,
+            channels,
+            overall_bitrate_kbps,
+            audio_bitrate_kbps,
+            has_cover,
+            cover_mime,
+            has_embedded_lyrics: lyric_lines > 0,
+            lyric_lines,
+            title,
+            artist,
+            album,
+        })
     }
 }
 

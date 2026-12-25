@@ -204,6 +204,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download macOS Universal DMG artifact
         uses: actions/download-artifact@v4
@@ -218,34 +220,37 @@ jobs:
           sha256sum *.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-dist/*.dmg
+
       - name: Prepare bilingual release notes
         run: |
           cat > release-notes.md <<'EOF'
-          ## 1Music v0.5.1 — Playback Reliability, Startup Hardening & Full-Stack Usability Overhaul
+          ## 1Music v0.6.0 — Curation Workbench, Persistent Session & Interactive Queue Evolution
 
-          聚焦「**真正每天可用**」的一次全栈稳定性大修：彻底解决 macOS `WKWebView` 播歌拒播/20 秒断流、二次启动超时崩溃、代理/TUN 误拦截、酷狗与 YouTube Music 搜索无结果、LX 沙箱栈溢出崩溃，并补齐播放队列、循环/随机模式与 macOS 原生文件夹选择等核心基础体验。
+          在 `v0.5.1` 播放与冷启动可靠性大修基础上，全面融合交互式待播队列抽屉（Up Next Queue Drawer）、独立随机/循环播放控制，并新增**本地跨平台歌单（Playlists & M3U8/JSON 导入导出）**、**播放会话与队列持久化恢复**、**最近播放与真实搜索历史**、**睡眠定时（Sleep Timer）**、**歌词时间轴微调与罗马音/双语切换**、**本地无损音频编码检测器（Audio Tag & Codec Inspector）**、**全局工作台快捷键面板**及 **Open API 实时同步歌词广播**。
 
-          > Major usability and reliability overhaul focused on end-to-end daily playback: fixes macOS WKWebView audio MIME rejection & 20s stream cutoff, non-blocking startup, Clash/Surge/Tailscale proxy compatibility, Kugou & YouTube Music search, LX sandbox crash safety, plus Play Queue, PlayMode controls, and native macOS folder picker.
+          > Builds upon the v0.5.1 playback reliability & startup hardening overhaul with an interactive slide-over Up Next Queue Drawer, dedicated Shuffle/Repeat controls, native Local Playlists (with M3U8/JSON import & export), persistent playback session & queue restoration, Listening History & Recent Searches, Sleep Timer with smooth fade-out, Lyric Offset & Romanization/Translation controls, Local Lossless Audio Codec Inspector, Global Keyboard Shortcuts, and live synced lyric broadcasting on the Local Open API.
 
-          ### v0.5.1 核心修复与升级 / Highlights
-          - **播放与音频代理核心修复 / Playback & Stream Proxy**:
-            - 拆分无总超时的专用流媒体 `stream_client`（仅保留连接/读超时），彻底解决无损音频播放与大体积 FLAC 下载 20 秒断流。
-            - `/api/stream/{token}` 首块魔数嗅探自动改写合法 `audio/*` `Content-Type`（不再透传 `application/x-www-form-urlencoded` / `octet-stream`）、移除音频流 `nosniff` 并补齐 `HEAD` 与完整 Range CORS。
-            - 放行 Clash/Surge/Mihomo Fake-IP（`198.18.0.0/15`）、Tailscale/CGNAT（`100.64.0.0/10`）及系统代理。
-            - 移除前端 `<audio>` 的 Web Audio `createMediaElementSource` 劫持，彻底避免 macOS 休眠/切换蓝牙耳机后静默；修复 `ScrubBar` 拖动风暴与 `NotAllowedError` 状态假死。
-          - **冷启动与桌面体验 / Startup & macOS Desktop**:
-            - 解除冷启动同步加载 QuickJS 沙箱的阻塞（二次冷启降至 `< 0.1s`），核心异常时展示可见诊断页与 `core.log` 而非静默闪退。
-            - 优先固定本地端口 `18473` 保住 `localStorage` 主题与封面缓存；支持 macOS 顶栏窗口拖拽并避让红绿灯；新增 macOS 原生文件夹选择弹窗。
-          - **音源沙箱、搜索与三平台流媒体 / Sources, Search & Official Streaming**:
-            - LX 沙箱补 `window`、放行混淆脚本 `eval`/`Function`、降低 `SANDBOX_STACK_LIMIT` 至 `512 KiB`（配合 8 MiB Tokio 栈）修复混淆源栈溢出 `SIGABRT`；改为流式 4KB 探活、跨仓库去重与三档健康排序。
-            - 修复酷狗（v3 搜索）、YouTube Music（移除失效 `params`）搜索返回 0 条的问题，升级酷我封面为 HTTPS。
-            - QQ 音乐全量接入 `zzc_sign`、修复微信登录与「我喜欢」歌单并补 `C400` 兜底；网易云稳定 `deviceId` 与完整 Cookie；YouTube Music 补 `SAPISID*HASH`、WKWebView AAC 优先选流与 403 预检。
-          - **播放控制与设置减负 / Player Controls & Cleaner UX**:
-            - 在播放栏与全屏详情页补齐 **播放队列弹窗** 与 **顺序/单曲循环/随机播放** 切换；打通多源下载、HTTP Range 断点续传与下载完成后自动入库；设置页将高级/扩展配置收敛至折叠面板。
+          ### 核心升级 / Highlights
+          - **播放与音频代理核心可靠性 / Playback & Stream Proxy (`v0.5.1` Base)**:
+            - 专用无总超时 `stream_client`、首块音频魔数嗅探改写 `audio/*`、放行 Clash/Surge Fake-IP 与 Tailscale/CGNAT、非阻塞异步加载 QuickJS 沙箱（二次冷启 `< 0.1s`）、三平台官方直连签名与会话加固。
+          - **交互式待播队列抽屉与会话持久化 / Interactive Up Next Queue & Session Persistence**:
+            - 侧滑式液态玻璃队列抽屉（支持拖拽与键盘排序、「下一首播放 / 加入队列」、一键将当前队列存为歌单），重启自动恢复上次曲目进度、音量、循环模式与完整待播队列。
+          - **原生跨平台歌单与最近播放 / Native Playlists & Listening History**:
+            - 支持创建、重命名、拖拽排序个人歌单，一键无损批量下载整张歌单，导入/导出 `.m3u8` 与 `.1music.json`；检索焦点舞台原生整合最近搜索与最近播放记录。
+          - **Apple Music 歌词舞台与本地无损工作台增强 / Lyrics Stage & Local Audiophile Workbench**:
+            - 新增睡眠定时器（15/30/45/60 分钟及播完本曲暂停）、歌词时间轴 `±0.5s` 微调、双语/罗马音切换与 `.lrc` 导出；本地曲库支持按曲目/歌手/专辑浏览与 `lofty` 原生采样率/位深/码率检测；本机 Open API (`127.0.0.1:23330`) 实时推送同步歌词行。
 
           ### 下载说明 / Downloads
           - **macOS Universal (Apple Silicon M1–M4 & Intel)**: `1Music-*-macOS-universal.dmg`
           - **Checksums**: `SHA256SUMS.txt`
+          - **Build Provenance Attestation / 构建溯源验证**: 可使用 [GitHub CLI (`gh`)](https://cli.github.com/) 验证安装包确由官方 GitHub Actions 工作流构建：
+            ```sh
+            gh attestation verify 1Music-*-macOS-universal.dmg --repo yimingwu425/1Music
+            ```
 
           ### 安装提示 / First Launch on macOS
           当前安装包已完成 ad-hoc 深度签名（`codesign --verify --deep --strict`），尚未经过 Apple Developer ID 公证。首次打开如提示「无法验证开发者」，请在核对 `SHA256SUMS.txt` 后于「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行：

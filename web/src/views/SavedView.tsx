@@ -1,5 +1,14 @@
 import { useMemo, useState } from 'react';
-import { Download, Heart, Music, Play } from 'lucide-react';
+import {
+  Download,
+  FolderPlus,
+  Heart,
+  ListEnd,
+  ListPlus,
+  Music,
+  Play,
+  Shuffle,
+} from 'lucide-react';
 import {
   bestQuality,
   canDownloadTrack,
@@ -15,6 +24,10 @@ export interface SavedViewProps {
   saved: Track[];
   currentTrackId: string | null;
   onPlay: (track: Track, queue: Track[]) => void;
+  onShufflePlay?: (tracks: Track[]) => void;
+  onPlayNext?: (track: Track) => void;
+  onAddToQueue?: (track: Track) => void;
+  onAddToPlaylist?: (tracks: Track[]) => void;
   onDownload: (track: Track) => void;
   onDownloadAll: (tracks: Track[]) => void;
   onUnsave: (track: Track) => void;
@@ -27,6 +40,10 @@ export function SavedView({
   saved,
   currentTrackId,
   onPlay,
+  onShufflePlay,
+  onPlayNext,
+  onAddToQueue,
+  onAddToPlaylist,
   onDownload,
   onDownloadAll,
   onUnsave,
@@ -58,6 +75,29 @@ export function SavedView({
 
         {saved.length > 0 && (
           <div className="saved-header-actions">
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ height: 36, padding: '0 16px' }}
+              disabled={filtered.length === 0}
+              onClick={() => filtered[0] && onPlay(filtered[0], filtered)}
+              data-testid="saved-play-all"
+            >
+              <Play size={14} strokeWidth={2} fill="currentColor" />
+              <span>{t('collection.playAll')}</span>
+            </button>
+            {onShufflePlay && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={filtered.length === 0}
+                onClick={() => onShufflePlay(filtered)}
+                data-testid="saved-shuffle-all"
+              >
+                <Shuffle size={14} strokeWidth={1.85} />
+                <span>{t('player.shuffle')}</span>
+              </button>
+            )}
             <input
               type="text"
               className="text-input saved-filter-input"
@@ -69,8 +109,7 @@ export function SavedView({
             {mode === 'local' && (
               <button
                 type="button"
-                className="btn-primary"
-                style={{ height: 36, padding: '0 16px' }}
+                className="btn-secondary"
                 disabled={downloadable.length === 0}
                 onClick={() => onDownloadAll(downloadable)}
                 data-testid="saved-download-all"
@@ -164,6 +203,42 @@ export function SavedView({
                   >
                     <Play size={15} strokeWidth={1.9} />
                   </button>
+                  {onPlayNext && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onPlayNext(track)}
+                      title={t('track.playNext')}
+                      aria-label={t('track.playNext')}
+                      data-testid="track-play-next-btn"
+                    >
+                      <ListPlus size={15} strokeWidth={1.8} />
+                    </button>
+                  )}
+                  {onAddToQueue && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onAddToQueue(track)}
+                      title={t('track.addToQueue')}
+                      aria-label={t('track.addToQueue')}
+                      data-testid="track-add-queue-btn"
+                    >
+                      <ListEnd size={15} strokeWidth={1.8} />
+                    </button>
+                  )}
+                  {onAddToPlaylist && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onAddToPlaylist([track])}
+                      title={t('track.addToPlaylist')}
+                      aria-label={t('track.addToPlaylist')}
+                      data-testid="track-add-playlist-btn"
+                    >
+                      <FolderPlus size={15} strokeWidth={1.75} />
+                    </button>
+                  )}
                   {allowDownload && (
                     <button
                       type="button"

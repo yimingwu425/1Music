@@ -58,12 +58,22 @@
   </tr>
   <tr>
     <td width="50%">
-      <strong>极简三项设置 &amp; 严格双语（<code>zh-CN</code> / <code>en</code>）</strong><br />
-      <sub>设置页仅保留 <strong>下载目录</strong>、<strong>语言（中文 / English）</strong> 与 <strong>外观（跟随系统 / 浅色 / 深色）</strong> 三项核心控制；全站使用编译期强校验的双语词典，杜绝漏翻与冗余开关。</sub>
+      <strong>双模式音乐工作台（本地无损 + 官方流媒体直连）</strong><br />
+      <sub><strong>本地模式</strong>聚合 LX 脚本、Meting / CHKSZ / UNM 解析器与子进程隔离 <code>.melox-plugin</code> 沙箱插件并提供无损下载；<strong>流媒体模式</strong>支持网易云音乐、QQ 音乐扫码与 YouTube Music Google OAuth 直连同步个人歌单、每日推荐与实时榜单。</sub>
     </td>
     <td width="50%">
-      <strong>精简四页导航 &amp; 本地 Open API</strong><br />
-      <sub>仅保留「检索 / 下载 / 收藏 / 设置」四个核心视图（<code>⌘K</code> 全局聚焦检索，支持单曲与批量无损下载），同时在 <code>http://127.0.0.1:23330</code> 提供兼容 LX Music 生态的本机环回 Open API。</sub>
+      <strong>交互式待播队列、个人歌单与会话续播</strong><br />
+      <sub>侧滑「待播队列」抽屉支持拖拽重排、一键下一首播放与存为歌单；原生 SQLite 个人歌单支持跨源混排与 <code>.m3u8</code> / <code>.1music.json</code> 无损导入导出；重启应用自动恢复上次播放队列与精确进度。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Apple Music 歌词舞台 &amp; 精细聆听控制</strong><br />
+      <sub>全屏 WebGL2 流光背景、光学景深虚化同步歌词、翻译 + 罗马音双轨开关、单曲持久化时间轴微调（<code>±0.5s</code>）、<code>.lrc</code> 歌词导出、保音高倍速播放（<code>0.75x–1.5x</code>）与音量柔化淡出睡眠定时。</sub>
+    </td>
+    <td width="50%">
+      <strong>本地发烧友曲库 &amp; 实时歌词 Open API</strong><br />
+      <sub>本地曲库支持曲目 / 歌手 / 专辑三维浏览与 <code>lofty</code> 音频编码/采样率/位深/内嵌标签检测器；<code>http://127.0.0.1:23330</code> 环回 Open API 实时推送当前逐行双语同步歌词（<code>lyricLineText</code> / <code>lyricLineAllText</code>），无缝驱动状态栏与桌面歌词工具。</sub>
     </td>
   </tr>
 </table>
@@ -76,16 +86,16 @@
 flowchart LR
   UI["desktop/ (Tauri v2 · macOS WKWebView)<br/>+ web/ (React 18 + TypeScript · 1Product v3.1)"]
   API["core/ (Rust 1music-core · axum)<br/>REST + SSE (/api/*) · Range Audio Proxy"]
-  SYNC["3-Repo Auto-Sync & QuickJS Sandbox<br/>(pdone / guoyue2010 / wzh15802 · rquickjs)"]
-  HEALTH["Per-(source, platform) Health Router<br/>Range 4KB Probe · Cooldown · Cross-Platform Failover"]
-  DL["Lossless Download Engine<br/>4-Worker Pool · flac24bit → 128k · lofty Tags"]
-  OPEN["Local Open API<br/>http://127.0.0.1:23330 (Loopback Only)"]
-  DB[("SQLite (1music.db)<br/>settings · saved · downloads · source_health")]
+  SYNC["3-Repo Auto-Sync · HTTP Resolvers<br/>+ QuickJS / Subprocess Plugin Sandbox"]
+  STREAM["Official Streaming Direct<br/>(NetEase QR · QQ/WeChat QR · YTM OAuth)"]
+  DL["Lossless Download & Local Library<br/>4-Worker Pool · flac24bit → 128k · lofty Inspector"]
+  OPEN["Local Open API (127.0.0.1:23330)<br/>Live Synced LRC · Token + Loopback Guard"]
+  DB[("SQLite (1music.db)<br/>playlists · history · session · offsets · saved")]
 
   UI <--> API
-  API --> HEALTH
-  SYNC --> HEALTH
-  HEALTH --> DL
+  API --> SYNC
+  API --> STREAM
+  SYNC --> DL
   API --> DB
   OPEN <--> API
 ```
@@ -100,10 +110,10 @@ flowchart LR
 
 - **Apple Silicon（M1 / M2 / M3 / M4）**：`1Music-*-macOS-arm64.dmg`
 - **Intel Mac**：`1Music-*-macOS-x64.dmg`
-- **完整性校验**：`SHA256SUMS.txt`
+- **完整性与供应链证明校验**：`SHA256SUMS.txt` + GitHub Artifact Attestations（`gh attestation verify 1Music-*.dmg --repo yimingwu425/1Music`）
 
 > [!IMPORTANT]
-> **macOS 首次打开提示**：安装包已完成 ad-hoc 深度签名，尚未经过 Apple Developer ID 公证。首次打开如提示「无法验证开发者」，请在核对 `SHA256SUMS.txt` 后于「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行：
+> **macOS 首次打开提示**：安装包已完成 ad-hoc 深度签名与 GitHub 构建溯源证明（Build Provenance Attestation），尚未经过 Apple Developer ID 公证。首次打开如提示「无法验证开发者」，请在核对 `SHA256SUMS.txt` 后于「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行：
 > ```sh
 > xattr -cr /Applications/1Music.app
 > ```

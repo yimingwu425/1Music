@@ -2,7 +2,9 @@ import { useState } from 'react';
 import {
   AlertCircle,
   Download,
+  FolderPlus,
   Heart,
+  ListMusic,
   Maximize2,
   MessageSquareQuote,
   Music,
@@ -30,20 +32,15 @@ import { useSharedArtwork } from '../motion/sharedArtworkStore';
 import { LiquidGlassSurface } from './LiquidGlass';
 import { PlayPauseMorphButton } from './PlayPauseMorphButton';
 import { QualityPopover } from './QualityPopover';
-import { QueuePopover } from './QueuePopover';
 import { ScrubBar } from './ScrubBar';
 
-function nextPlayMode(mode: PlayMode): PlayMode {
-  if (mode === 'listloop') return 'singleloop';
-  if (mode === 'singleloop') return 'shuffle';
-  return 'listloop';
-}
-
-interface PlayBarProps {
+export interface PlayBarProps {
   mode: AppMode;
   player: PlayerSnapshot;
   buffering?: boolean;
-  queue: Track[];
+  queue?: Track[];
+  queueCount?: number;
+  queueOpen?: boolean;
   progress: number;
   duration: number;
   isSaved: boolean;
@@ -52,14 +49,16 @@ interface PlayBarProps {
   liquidGlassEnabled: boolean;
   reduceMotion: boolean;
   onTogglePlay: () => void;
-  onRetry: () => void;
+  onRetry?: () => void;
   onPrev: () => void;
   onNext: () => void;
   onSeek: (secs: number) => void;
   onScrubbingChange?: (dragging: boolean) => void;
   onVolume: (vol: number) => void;
+  onToggleMute?: () => void;
   onChangePlayMode: (mode: PlayMode) => void;
-  onSelectQueueTrack: (track: Track) => void;
+  onToggleQueue?: () => void;
+  onAddToPlaylist?: (track: Track) => void;
   onChangePlayQuality: (q: Quality) => void;
   onChangeDownloadQuality: (q: Quality) => void;
   onToggleSave: (track: Track) => void;
@@ -73,6 +72,8 @@ export function PlayBar({
   player,
   buffering = false,
   queue,
+  queueCount,
+  queueOpen = false,
   progress,
   duration,
   isSaved,
@@ -87,8 +88,10 @@ export function PlayBar({
   onSeek,
   onScrubbingChange,
   onVolume,
+  onToggleMute,
   onChangePlayMode,
-  onSelectQueueTrack,
+  onToggleQueue,
+  onAddToPlaylist,
   onChangePlayQuality,
   onChangeDownloadQuality,
   onToggleSave,
@@ -107,7 +110,21 @@ export function PlayBar({
   const coverHidden = hiddenKeys.has('mini-player-artwork');
   const allowDownload = canDownloadTrack(track, mode);
   const isFailed = player.status === 'failed';
-  const playModeLabel = t(`player.playMode.${player.playMode}` as TranslationKey);
+  const isShuffle = player.playMode === 'shuffle';
+  const isSingleLoop = player.playMode === 'singleloop';
+  const effectiveQueueCount = queueCount ?? queue?.length ?? player.queueLen ?? 0;
+
+  const handleToggleShuffle = () => {
+    onChangePlayMode(isShuffle ? 'listloop' : 'shuffle');
+  };
+
+  const handleCycleRepeat = () => {
+    onChangePlayMode(isSingleLoop ? 'listloop' : 'singleloop');
+  };
+
+  const repeatTitle = isSingleLoop
+    ? t('player.mode.singleloop')
+    : t('player.mode.listloop');
 
   return (
     <div className="playbar-wrap">
@@ -199,9 +216,9 @@ export function PlayBar({
           </div>
         </button>
 
-        {/* Right: Retry (if failed) + Quality + Volume + PlayMode + Queue + Save + Download + Lyrics */}
+        {/* Right: Retry (if failed) + Quality + Volume + Shuffle + Repeat + Queue + Save + Playlist + Download + Lyrics */}
         <div className="playbar-right">
-          {isFailed && (
+          {isFailed && onRetry && (
             <button
               type="button"
               className="playbar-retry-pill"
@@ -230,7 +247,9 @@ export function PlayBar({
               type="button"
               className="icon-btn"
               style={{ width: 28, height: 28 }}
-              onClick={() => onVolume(player.volume > 0 ? 0 : 0.85)}
+              onClick={() =>
+                onToggleMute ? onToggleMute() : onVolume(player.volume > 0 ? 0 : 0.85)
+              }
               aria-label="Toggle mute"
             >
               {player.volume <= 0.01 ? (
@@ -250,30 +269,53 @@ export function PlayBar({
 
           <button
             type="button"
-            className={`icon-btn${player.playMode !== 'listloop' ? ' active' : ''}`}
+            className={`icon-btn${isShuffle ? ' active' : ''}`}
             style={{ width: 30, height: 30 }}
-            onClick={() => onChangePlayMode(nextPlayMode(player.playMode))}
-            title={playModeLabel}
-            aria-label={playModeLabel}
-            data-testid="playbar-mode-btn"
+            onClick={handleToggleShuffle}
+            title={t('player.shuffle')}
+            aria-label={t('player.shuffle')}
+            aria-pressed={isShuffle}
+            data-testid="playbar-shuffle-btn"
           >
-            {player.playMode === 'singleloop' ? (
-              <Repeat1 size={15} strokeWidth={1.85} />
-            ) : player.playMode === 'shuffle' ? (
-              <Shuffle size={15} strokeWidth={1.85} />
+            <Shuffle size={15} strokeWidth={1.8} />
+          </button>
+
+          <button
+            type="button"
+            className={`icon-btn${isSingleLoop ? ' active' : ''}`}
+            style={{ width: 30, height: 30 }}
+            onClick={handleCycleRepeat}
+            title={repeatTitle}
+            aria-label={repeatTitle}
+            aria-pressed={isSingleLoop}
+            data-testid="playbar-repeat-btn"
+          >
+            {isSingleLoop ? (
+              <Repeat1 size={15} strokeWidth={1.8} />
             ) : (
-              <Repeat size={15} strokeWidth={1.85} />
+              <Repeat size={15} strokeWidth={1.8} />
             )}
           </button>
 
-          <QueuePopover
-            queue={queue}
-            currentTrackId={track.id}
-            queueIndex={player.queueIndex}
-            variant="bar"
-            onSelectTrack={onSelectQueueTrack}
-            t={t}
-          />
+          {onToggleQueue && (
+            <button
+              type="button"
+              className={`icon-btn queue-trigger-btn${queueOpen ? ' active' : ''}`}
+              style={{ width: 32, height: 30 }}
+              onClick={onToggleQueue}
+              title={t('player.queue')}
+              aria-label={t('player.queue')}
+              aria-expanded={queueOpen}
+              data-testid="playbar-queue-btn"
+            >
+              <ListMusic size={15} strokeWidth={1.8} />
+              {effectiveQueueCount > 0 && (
+                <span className="queue-badge tabular" data-testid="playbar-queue-badge">
+                  {effectiveQueueCount}
+                </span>
+              )}
+            </button>
+          )}
 
           <button
             type="button"
@@ -284,6 +326,20 @@ export function PlayBar({
           >
             <Heart size={15} strokeWidth={1.8} fill={isSaved ? 'currentColor' : 'none'} />
           </button>
+
+          {onAddToPlaylist && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 30, height: 30 }}
+              onClick={() => onAddToPlaylist(track)}
+              title={t('track.addToPlaylist')}
+              aria-label={t('track.addToPlaylist')}
+              data-testid="playbar-add-playlist-btn"
+            >
+              <FolderPlus size={15} strokeWidth={1.8} />
+            </button>
+          )}
 
           {allowDownload && (
             <button

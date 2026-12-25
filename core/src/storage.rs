@@ -1,7 +1,8 @@
 use crate::models::{
     now_millis, AppMode, AppSettings, AppSettingsPatch, Appearance, DownloadStatus, DownloadTask,
-    Language, Platform, ResolverConfig, ResolverKind, SourceHealthRecord, SourceScriptRecord,
-    StreamingAccountStatus, StreamingPlatform, Track,
+    Language, PersistedPlayerSession, Platform, PlayHistoryEntry, ResolverConfig, ResolverKind,
+    SourceHealthRecord, SourceScriptRecord, StreamingAccountStatus, StreamingPlatform, Track,
+    UserPlaylistDetail, UserPlaylistSummary,
 };
 use crate::sync_util::MutexExt;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -151,6 +152,36 @@ impl Storage {
                 extra_json TEXT NOT NULL,
                 extra_label TEXT NOT NULL,
                 login_method TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS user_playlists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS user_playlist_tracks (
+                playlist_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                track_id TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (playlist_id, position)
+            );
+            CREATE TABLE IF NOT EXISTS play_history (
+                track_id TEXT PRIMARY KEY,
+                track_json TEXT NOT NULL,
+                play_count INTEGER NOT NULL DEFAULT 1,
+                last_played_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS search_history (
+                query TEXT PRIMARY KEY,
+                searched_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS lyric_offsets (
+                track_id TEXT PRIMARY KEY,
+                offset_ms INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
             ",
@@ -1060,6 +1091,592 @@ impl Storage {
         )?;
         Ok(rows > 0)
     }
+
+    // -------------------------------------------------------------------------
+    // Player Session Persistence (v0.6.0)
+    // -------------------------------------------------------------------------
+
+    pub fn save_player_session(&self, session: &PersistedPlayerSession) -> rusqlite::Result<()> {
+        let Ok(raw) = serde_json::to_string(session) else {
+            return Ok(());
+        };
+        let conn = self.conn.lock_or_recover();
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('player_session_v1', ?1)",
+            params![raw],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_player_session(&self) -> Option<PersistedPlayerSession> {
+        let conn = self.conn.lock_or_recover();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'player_session_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<PersistedPlayerSession>(&s).ok())
+    }
+
+    // -------------------------------------------------------------------------
+    // User Playlists CRUD & Reordering (v0.6.0)
+    // -------------------------------------------------------------------------
+
+    fn read_playlist_tracks_locked(conn: &Connection, playlist_id: &str) -> Vec<Track> {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT track_json FROM user_playlist_tracks
+             WHERE playlist_id = ?1
+             ORDER BY position ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![playlist_id], |row| row.get::<_, String>(0))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.ok())
+            .filter_map(|raw| serde_json::from_str::<Track>(&raw).ok())
+            .collect()
+    }
+
+    fn write_playlist_tracks_locked(
+        conn: &Connection,
+        playlist_id: &str,
+        tracks: &[Track],
+        now: i64,
+    ) -> Result<(), String> {
+        conn.execute(
+            "DELETE FROM user_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+        )
+        .map_err(|e| e.to_string())?;
+        for (pos, track) in tracks.iter().enumerate() {
+            let raw = serde_json::to_string(track).map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO user_playlist_tracks (playlist_id, position, track_id, track_json, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![playlist_id, pos as i64, track.id, raw, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn summarize_playlist(
+        id: String,
+        name: String,
+        description: String,
+        created_at: i64,
+        updated_at: i64,
+        tracks: &[Track],
+    ) -> UserPlaylistSummary {
+        let cover_url = tracks.iter().find_map(|t| {
+            t.pic_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let total_duration_secs = tracks
+            .iter()
+            .map(|t| {
+                if t.duration_secs.is_finite() && t.duration_secs > 0.0 {
+                    t.duration_secs
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        UserPlaylistSummary {
+            id,
+            name,
+            description,
+            cover_url,
+            track_count: tracks.len(),
+            total_duration_secs,
+            created_at,
+            updated_at,
+        }
+    }
+
+    pub fn list_playlists(&self) -> Vec<UserPlaylistSummary> {
+        let conn = self.conn.lock_or_recover();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, description, created_at, updated_at
+             FROM user_playlists
+             ORDER BY updated_at DESC, created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        let rows: Vec<(String, String, String, i64, i64)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.ok())
+            .collect();
+
+        rows.into_iter()
+            .map(|(id, name, desc, created_at, updated_at)| {
+                let tracks = Self::read_playlist_tracks_locked(&conn, &id);
+                Self::summarize_playlist(id, name, desc, created_at, updated_at, &tracks)
+            })
+            .collect()
+    }
+
+    pub fn get_playlist(&self, id: &str) -> Option<UserPlaylistDetail> {
+        let conn = self.conn.lock_or_recover();
+        let (name, description, created_at, updated_at): (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT name, description, created_at, updated_at FROM user_playlists WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let tracks = Self::read_playlist_tracks_locked(&conn, id);
+        let summary = Self::summarize_playlist(
+            id.to_string(),
+            name,
+            description,
+            created_at,
+            updated_at,
+            &tracks,
+        );
+        Some(UserPlaylistDetail { summary, tracks })
+    }
+
+    pub fn create_playlist(
+        &self,
+        name: &str,
+        description: &str,
+        initial_tracks: &[Track],
+    ) -> Result<UserPlaylistDetail, String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("playlist name must not be empty".into());
+        }
+        if clean_name.chars().count() > 80 {
+            return Err("playlist name exceeds 80 characters".into());
+        }
+        let clean_desc: String = description.trim().chars().take(300).collect();
+        let id = format!("pl_{}", uuid::Uuid::new_v4().simple());
+        let now = now_millis();
+
+        let mut deduped = Vec::with_capacity(initial_tracks.len());
+        let mut seen = HashSet::new();
+        for tr in initial_tracks {
+            if seen.insert(tr.id.clone()) {
+                deduped.push(tr.clone());
+            }
+        }
+
+        {
+            let mut conn = self.conn.lock_or_recover();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO user_playlists (id, name, description, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, clean_name, clean_desc, now, now],
+            )
+            .map_err(|e| e.to_string())?;
+            Self::write_playlist_tracks_locked(&tx, &id, &deduped, now)?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        let summary =
+            Self::summarize_playlist(id, clean_name.to_string(), clean_desc, now, now, &deduped);
+        Ok(UserPlaylistDetail {
+            summary,
+            tracks: deduped,
+        })
+    }
+
+    pub fn update_playlist(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<Option<UserPlaylistDetail>, String> {
+        let existing = {
+            let conn = self.conn.lock_or_recover();
+            conn.query_row(
+                "SELECT name, description, created_at FROM user_playlists WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        };
+        let Some((cur_name, cur_desc, created_at)) = existing else {
+            return Ok(None);
+        };
+        let next_name = match name {
+            Some(n) => {
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
+                    return Err("playlist name must not be empty".into());
+                }
+                if trimmed.chars().count() > 80 {
+                    return Err("playlist name exceeds 80 characters".into());
+                }
+                trimmed.to_string()
+            }
+            None => cur_name,
+        };
+        let next_desc = match description {
+            Some(d) => d.trim().chars().take(300).collect(),
+            None => cur_desc,
+        };
+        let now = now_millis();
+        let tracks = {
+            let conn = self.conn.lock_or_recover();
+            conn.execute(
+                "UPDATE user_playlists SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
+                params![next_name, next_desc, now, id],
+            )
+            .map_err(|e| e.to_string())?;
+            Self::read_playlist_tracks_locked(&conn, id)
+        };
+        let summary = Self::summarize_playlist(
+            id.to_string(),
+            next_name,
+            next_desc,
+            created_at,
+            now,
+            &tracks,
+        );
+        Ok(Some(UserPlaylistDetail { summary, tracks }))
+    }
+
+    pub fn delete_playlist(&self, id: &str) -> rusqlite::Result<bool> {
+        let mut conn = self.conn.lock_or_recover();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM user_playlist_tracks WHERE playlist_id = ?1",
+            params![id],
+        )?;
+        let rows = tx.execute("DELETE FROM user_playlists WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    pub fn add_tracks_to_playlist(
+        &self,
+        id: &str,
+        new_tracks: &[Track],
+    ) -> Result<Option<UserPlaylistDetail>, String> {
+        if new_tracks.is_empty() {
+            return Err("tracks must not be empty".into());
+        }
+        let now = now_millis();
+        let (name, description, created_at, merged) = {
+            let mut conn = self.conn.lock_or_recover();
+            let meta: Option<(String, String, i64)> = conn
+                .query_row(
+                    "SELECT name, description, created_at FROM user_playlists WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((name, description, created_at)) = meta else {
+                return Ok(None);
+            };
+            let mut tracks = Self::read_playlist_tracks_locked(&conn, id);
+            let mut seen: HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
+            for tr in new_tracks {
+                if seen.insert(tr.id.clone()) {
+                    tracks.push(tr.clone());
+                }
+            }
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            Self::write_playlist_tracks_locked(&tx, id, &tracks, now)?;
+            tx.execute(
+                "UPDATE user_playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            (name, description, created_at, tracks)
+        };
+        let summary =
+            Self::summarize_playlist(id.to_string(), name, description, created_at, now, &merged);
+        Ok(Some(UserPlaylistDetail {
+            summary,
+            tracks: merged,
+        }))
+    }
+
+    pub fn reorder_playlist_track(
+        &self,
+        id: &str,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<Option<UserPlaylistDetail>, String> {
+        let now = now_millis();
+        let (name, description, created_at, tracks) = {
+            let mut conn = self.conn.lock_or_recover();
+            let meta: Option<(String, String, i64)> = conn
+                .query_row(
+                    "SELECT name, description, created_at FROM user_playlists WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((name, description, created_at)) = meta else {
+                return Ok(None);
+            };
+            let mut tracks = Self::read_playlist_tracks_locked(&conn, id);
+            if from_index >= tracks.len() || to_index >= tracks.len() {
+                return Err(format!(
+                    "playlist track index out of bounds: from={from_index}, to={to_index}, len={}",
+                    tracks.len()
+                ));
+            }
+            if from_index != to_index {
+                let item = tracks.remove(from_index);
+                tracks.insert(to_index, item);
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                Self::write_playlist_tracks_locked(&tx, id, &tracks, now)?;
+                tx.execute(
+                    "UPDATE user_playlists SET updated_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            (name, description, created_at, tracks)
+        };
+        let summary =
+            Self::summarize_playlist(id.to_string(), name, description, created_at, now, &tracks);
+        Ok(Some(UserPlaylistDetail { summary, tracks }))
+    }
+
+    pub fn remove_playlist_track(
+        &self,
+        id: &str,
+        index: usize,
+    ) -> Result<Option<UserPlaylistDetail>, String> {
+        let now = now_millis();
+        let (name, description, created_at, tracks) = {
+            let mut conn = self.conn.lock_or_recover();
+            let meta: Option<(String, String, i64)> = conn
+                .query_row(
+                    "SELECT name, description, created_at FROM user_playlists WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((name, description, created_at)) = meta else {
+                return Ok(None);
+            };
+            let mut tracks = Self::read_playlist_tracks_locked(&conn, id);
+            if index >= tracks.len() {
+                return Err(format!(
+                    "playlist track index out of bounds: index={index}, len={}",
+                    tracks.len()
+                ));
+            }
+            tracks.remove(index);
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            Self::write_playlist_tracks_locked(&tx, id, &tracks, now)?;
+            tx.execute(
+                "UPDATE user_playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            (name, description, created_at, tracks)
+        };
+        let summary =
+            Self::summarize_playlist(id.to_string(), name, description, created_at, now, &tracks);
+        Ok(Some(UserPlaylistDetail { summary, tracks }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Play History & Search History & Lyric Offsets (v0.6.0)
+    // -------------------------------------------------------------------------
+
+    pub fn record_play_history(&self, track: &Track) -> rusqlite::Result<()> {
+        let Ok(raw) = serde_json::to_string(track) else {
+            return Ok(());
+        };
+        let conn = self.conn.lock_or_recover();
+        let prev_max: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(last_played_at), 0) FROM play_history",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let ts = now_millis().max(prev_max + 1);
+        conn.execute(
+            "INSERT INTO play_history (track_id, track_json, play_count, last_played_at)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(track_id) DO UPDATE SET
+               track_json = excluded.track_json,
+               play_count = play_history.play_count + 1,
+               last_played_at = excluded.last_played_at",
+            params![track.id, raw, ts],
+        )?;
+        conn.execute(
+            "DELETE FROM play_history WHERE track_id NOT IN (
+                SELECT track_id FROM play_history ORDER BY last_played_at DESC LIMIT 200
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_play_history(&self, limit: usize) -> Vec<PlayHistoryEntry> {
+        let capped = limit.clamp(1, 200) as i64;
+        let conn = self.conn.lock_or_recover();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT track_json, play_count, last_played_at
+             FROM play_history
+             ORDER BY last_played_at DESC
+             LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![capped], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.ok())
+        .filter_map(|(raw, play_count, last_played_at)| {
+            let track = serde_json::from_str::<Track>(&raw).ok()?;
+            Some(PlayHistoryEntry {
+                track,
+                play_count,
+                last_played_at,
+            })
+        })
+        .collect()
+    }
+
+    pub fn clear_play_history(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock_or_recover();
+        conn.execute("DELETE FROM play_history", [])?;
+        Ok(())
+    }
+
+    pub fn record_search_query(&self, query: &str) -> rusqlite::Result<Vec<String>> {
+        let trimmed = query.trim();
+        if !trimmed.is_empty() && trimmed.chars().count() <= 100 {
+            let conn = self.conn.lock_or_recover();
+            let prev_max: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(searched_at), 0) FROM search_history",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            let ts = now_millis().max(prev_max + 1);
+            conn.execute(
+                "INSERT OR REPLACE INTO search_history (query, searched_at) VALUES (?1, ?2)",
+                params![trimmed, ts],
+            )?;
+            conn.execute(
+                "DELETE FROM search_history WHERE query NOT IN (
+                    SELECT query FROM search_history ORDER BY searched_at DESC LIMIT 20
+                 )",
+                [],
+            )?;
+        }
+        Ok(self.list_search_history())
+    }
+
+    pub fn list_search_history(&self) -> Vec<String> {
+        let conn = self.conn.lock_or_recover();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT query FROM search_history ORDER BY searched_at DESC LIMIT 20")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.ok())
+            .collect()
+    }
+
+    pub fn remove_search_query(&self, query: &str) -> rusqlite::Result<Vec<String>> {
+        {
+            let conn = self.conn.lock_or_recover();
+            conn.execute(
+                "DELETE FROM search_history WHERE query = ?1",
+                params![query.trim()],
+            )?;
+        }
+        Ok(self.list_search_history())
+    }
+
+    pub fn clear_search_history(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock_or_recover();
+        conn.execute("DELETE FROM search_history", [])?;
+        Ok(())
+    }
+
+    pub fn get_lyric_offset_ms(&self, track_id: &str) -> i64 {
+        let conn = self.conn.lock_or_recover();
+        conn.query_row(
+            "SELECT offset_ms FROM lyric_offsets WHERE track_id = ?1",
+            params![track_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    pub fn set_lyric_offset_ms(&self, track_id: &str, offset_ms: i64) -> rusqlite::Result<i64> {
+        let clamped = offset_ms.clamp(-30_000, 30_000);
+        let conn = self.conn.lock_or_recover();
+        if clamped == 0 {
+            conn.execute(
+                "DELETE FROM lyric_offsets WHERE track_id = ?1",
+                params![track_id],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO lyric_offsets (track_id, offset_ms, updated_at)
+                 VALUES (?1, ?2, ?3)",
+                params![track_id, clamped, now_millis()],
+            )?;
+        }
+        Ok(clamped)
+    }
 }
 
 /// Expand leading `~` or `~/` using the `HOME` (or Windows `USERPROFILE`) environment variable.
@@ -1209,5 +1826,128 @@ mod tests {
         let saved = reopened.list_saved();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].name, "晴天");
+    }
+
+    #[test]
+    fn playlists_history_session_and_lyric_offsets_work_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v060.db");
+        let store = Storage::open(&db, dir.path().join("dl")).unwrap();
+
+        let mk_track = |id: &str, name: &str, dur: f64, pic: Option<&str>| Track {
+            id: id.into(),
+            source: Platform::Kw,
+            songmid: id.into(),
+            name: name.into(),
+            singer: "周杰伦".into(),
+            album_name: "范特西".into(),
+            album_id: "alb1".into(),
+            interval: "04:00".into(),
+            duration_secs: dur,
+            pic_url: pic.map(str::to_string),
+            qualities: vec![QualityInfo {
+                quality: Quality::Flac,
+                size: None,
+                hash: None,
+            }],
+            hash: None,
+            copyright_id: None,
+            str_media_mid: None,
+            song_id: None,
+            lrc_url: None,
+            local_path: None,
+            plugin_id: None,
+        };
+
+        let t1 = mk_track("kw_1", "爱在西元前", 234.0, None);
+        let t2 = mk_track("kw_2", "简单爱", 270.0, Some("https://img.example/2.jpg"));
+        let t3 = mk_track("kw_3", "安静", 330.0, None);
+
+        // Playlists CRUD + deduplication + reorder + remove
+        assert!(store.create_playlist("   ", "", &[]).is_err());
+        let created = store
+            .create_playlist(
+                "  深夜无损精选  ",
+                "个人珍藏",
+                &[t1.clone(), t1.clone(), t2.clone()],
+            )
+            .unwrap();
+        assert_eq!(created.summary.name, "深夜无损精选");
+        assert_eq!(created.summary.track_count, 2);
+        assert_eq!(created.summary.total_duration_secs, 504.0);
+        assert_eq!(
+            created.summary.cover_url.as_deref(),
+            Some("https://img.example/2.jpg")
+        );
+
+        let added = store
+            .add_tracks_to_playlist(&created.summary.id, &[t2.clone(), t3.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(added.tracks.len(), 3);
+
+        let reordered = store
+            .reorder_playlist_track(&created.summary.id, 2, 0)
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = reordered.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["kw_3", "kw_1", "kw_2"]);
+
+        let renamed = store
+            .update_playlist(&created.summary.id, Some("深夜编码歌单"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.summary.name, "深夜编码歌单");
+
+        let removed = store
+            .remove_playlist_track(&created.summary.id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed.tracks.len(), 2);
+
+        // Play history increments play_count & orders most-recent-first
+        store.record_play_history(&t1).unwrap();
+        store.record_play_history(&t2).unwrap();
+        store.record_play_history(&t1).unwrap();
+        let hist = store.list_play_history(20);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].track.id, "kw_1");
+        assert_eq!(hist[0].play_count, 2);
+
+        // Search history & lyric offsets & player session
+        store.record_search_query("  周杰伦  ").unwrap();
+        store.record_search_query("坂本龙一").unwrap();
+        let searches = store.list_search_history();
+        assert_eq!(searches, vec!["坂本龙一", "周杰伦"]);
+        store.remove_search_query("坂本龙一").unwrap();
+        assert_eq!(store.list_search_history(), vec!["周杰伦"]);
+
+        assert_eq!(store.set_lyric_offset_ms("kw_1", -500).unwrap(), -500);
+        assert_eq!(store.get_lyric_offset_ms("kw_1"), -500);
+        assert_eq!(store.set_lyric_offset_ms("kw_1", 0).unwrap(), 0);
+        assert_eq!(store.get_lyric_offset_ms("kw_1"), 0);
+
+        store
+            .save_player_session(&PersistedPlayerSession {
+                track: Some(t2.clone()),
+                queue: vec![t1.clone(), t2.clone()],
+                queue_index: 1,
+                progress: 88.5,
+                duration: 270.0,
+                volume: 0.72,
+                play_mode: crate::models::PlayMode::Shuffle,
+            })
+            .unwrap();
+
+        let reopened = Storage::open(&db, dir.path().join("dl")).unwrap();
+        let sess = reopened.load_player_session().expect("persisted session");
+        assert_eq!(sess.track.as_ref().map(|t| t.id.as_str()), Some("kw_2"));
+        assert_eq!(sess.queue.len(), 2);
+        assert_eq!(sess.queue_index, 1);
+        assert_eq!(sess.progress, 88.5);
+        assert_eq!(sess.play_mode, crate::models::PlayMode::Shuffle);
+
+        assert!(reopened.delete_playlist(&created.summary.id).unwrap());
+        assert!(reopened.list_playlists().is_empty());
     }
 }

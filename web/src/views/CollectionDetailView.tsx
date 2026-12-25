@@ -1,5 +1,16 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Download, Heart, Loader2, Music, Play } from 'lucide-react';
+import {
+  ArrowLeft,
+  Download,
+  FolderPlus,
+  Heart,
+  ListEnd,
+  ListPlus,
+  Loader2,
+  Music,
+  Play,
+  Shuffle,
+} from 'lucide-react';
 import {
   api,
   bestQuality,
@@ -25,6 +36,10 @@ interface CollectionDetailViewProps {
   liquidGlassEnabled: boolean;
   onBack: () => void;
   onPlay: (track: Track, queue: Track[]) => void;
+  onShufflePlay?: (tracks: Track[]) => void;
+  onPlayNext?: (track: Track) => void;
+  onAddToQueue?: (track: Track) => void;
+  onAddToPlaylist?: (tracks: Track[]) => void;
   onDownload: (tracks: Track[]) => void;
   onToggleSave: (track: Track) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
@@ -39,6 +54,10 @@ export function CollectionDetailView({
   liquidGlassEnabled,
   onBack,
   onPlay,
+  onShufflePlay,
+  onPlayNext,
+  onAddToQueue,
+  onAddToPlaylist,
   onDownload,
   onToggleSave,
   t,
@@ -127,6 +146,27 @@ export function CollectionDetailView({
               <Play size={15} strokeWidth={2} fill="currentColor" />
               <span>{t('collection.playAll')}</span>
             </button>
+            {onShufflePlay && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={tracks.length === 0}
+                onClick={() => onShufflePlay(tracks)}
+              >
+                <Shuffle size={14} strokeWidth={1.85} />
+                <span>{t('player.shuffle')}</span>
+              </button>
+            )}
+            {onAddToPlaylist && tracks.length > 0 && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => onAddToPlaylist(tracks)}
+              >
+                <FolderPlus size={15} strokeWidth={1.85} />
+                <span>{t('track.addToPlaylist')}</span>
+              </button>
+            )}
             {downloadableTracks.length > 0 && (
               <button
                 type="button"
@@ -209,13 +249,46 @@ export function CollectionDetailView({
                 <div className="track-actions">
                   <button
                     type="button"
-                    className="icon-btn"
+                    className={`icon-btn${isCurrent ? ' active' : ''}`}
                     onClick={() => onPlay(track, tracks)}
                     title={t('track.play')}
                     aria-label={t('track.play')}
                   >
                     <Play size={15} strokeWidth={1.9} fill="currentColor" />
                   </button>
+                  {onPlayNext && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onPlayNext(track)}
+                      title={t('track.playNext')}
+                      aria-label={t('track.playNext')}
+                    >
+                      <ListPlus size={15} strokeWidth={1.8} />
+                    </button>
+                  )}
+                  {onAddToQueue && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onAddToQueue(track)}
+                      title={t('track.addToQueue')}
+                      aria-label={t('track.addToQueue')}
+                    >
+                      <ListEnd size={15} strokeWidth={1.8} />
+                    </button>
+                  )}
+                  {onAddToPlaylist && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => onAddToPlaylist([track])}
+                      title={t('track.addToPlaylist')}
+                      aria-label={t('track.addToPlaylist')}
+                    >
+                      <FolderPlus size={15} strokeWidth={1.75} />
+                    </button>
+                  )}
                   {allowDownload && (
                     <button
                       type="button"
