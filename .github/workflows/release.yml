@@ -204,6 +204,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download macOS Universal DMG artifact
         uses: actions/download-artifact@v4
@@ -217,6 +219,11 @@ jobs:
           ls -lh *.dmg
           sha256sum *.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-dist/*.dmg
 
       - name: Prepare bilingual release notes
         run: |
@@ -241,6 +248,10 @@ jobs:
           ### 下载说明 / Downloads
           - **macOS Universal (Apple Silicon M1–M4 & Intel)**: `1Music-*-macOS-universal.dmg`
           - **Checksums**: `SHA256SUMS.txt`
+          - **Build Provenance Attestation / 构建溯源验证**: 可使用 [GitHub CLI (`gh`)](https://cli.github.com/) 验证安装包确由官方 GitHub Actions 工作流构建：
+            ```sh
+            gh attestation verify 1Music-*-macOS-universal.dmg --repo yimingwu425/1Music
+            ```
 
           ### 安装提示 / First Launch on macOS
           当前安装包已完成 ad-hoc 深度签名（`codesign --verify --deep --strict`），尚未经过 Apple Developer ID 公证。首次打开如提示「无法验证开发者」，请在核对 `SHA256SUMS.txt` 后于「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行：
