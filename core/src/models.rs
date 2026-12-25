@@ -537,6 +537,14 @@ impl Default for PlayerSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    pub tracks: Vec<Track>,
+    pub queue_index: usize,
+    pub queue_len: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DownloadStatus {
@@ -831,6 +839,7 @@ pub enum ServerEvent {
     ResolversUpdated,
     PluginsUpdated,
     AccountsUpdated,
+    QueueUpdated,
 }
 
 pub fn format_play_time(secs: f64) -> String {

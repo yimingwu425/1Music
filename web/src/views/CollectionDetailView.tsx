@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Download, Heart, Loader2, Music, Play } from 'lucide-react';
+import { ArrowLeft, Download, Heart, ListPlus, ListStart, Loader2, Music, Play } from 'lucide-react';
 import {
   api,
   bestQuality,
@@ -25,6 +25,8 @@ interface CollectionDetailViewProps {
   liquidGlassEnabled: boolean;
   onBack: () => void;
   onPlay: (track: Track, queue: Track[]) => void;
+  onPlayNext: (track: Track) => void;
+  onAddToQueue: (track: Track) => void;
   onDownload: (tracks: Track[]) => void;
   onToggleSave: (track: Track) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
@@ -39,6 +41,8 @@ export function CollectionDetailView({
   liquidGlassEnabled,
   onBack,
   onPlay,
+  onPlayNext,
+  onAddToQueue,
   onDownload,
   onToggleSave,
   t,
@@ -215,6 +219,26 @@ export function CollectionDetailView({
                     aria-label={t('track.play')}
                   >
                     <Play size={15} strokeWidth={1.9} fill="currentColor" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onPlayNext(track)}
+                    title={t('track.playNext')}
+                    aria-label={t('track.playNext')}
+                    data-testid="track-play-next-btn"
+                  >
+                    <ListStart size={15} strokeWidth={1.75} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onAddToQueue(track)}
+                    title={t('track.addToQueue')}
+                    aria-label={t('track.addToQueue')}
+                    data-testid="track-add-queue-btn"
+                  >
+                    <ListPlus size={15} strokeWidth={1.75} />
                   </button>
                   {allowDownload && (
                     <button

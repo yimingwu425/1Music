@@ -11,6 +11,7 @@ import {
 import { LiquidGlassFilters } from './components/LiquidGlass';
 import { PlayBar } from './components/PlayBar';
 import { PlaybackErrorBanner } from './components/PlaybackErrorBanner';
+import { QueueDrawer } from './components/QueueDrawer';
 import { Sidebar } from './components/Sidebar';
 import { StreamingLoginModal } from './components/StreamingLoginModal';
 import { ToastStack } from './components/ToastStack';
@@ -322,6 +323,8 @@ function AppInner() {
                   liquidGlassEnabled={store.settings.liquidGlassEnabled}
                   onBack={handleCloseCollection}
                   onPlay={(track, queue) => void store.playTrack(track, queue)}
+                  onPlayNext={(track) => void store.enqueueNext([track])}
+                  onAddToQueue={(track) => void store.appendToQueue([track])}
                   onDownload={(tracks) => void store.enqueueDownloads(tracks)}
                   onToggleSave={(track) => void store.toggleSaveTrack(track)}
                   t={store.t}
@@ -338,6 +341,8 @@ function AppInner() {
                       onLogout={store.logoutStreamingAccount}
                       onOpenCollection={handleOpenCollection}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onPlayNext={(track) => void store.enqueueNext([track])}
+                      onAddToQueue={(track) => void store.appendToQueue([track])}
                       onToggleSave={(track) => void store.toggleSaveTrack(track)}
                       t={store.t}
                     />
@@ -369,6 +374,8 @@ function AppInner() {
                       liquidGlassEnabled={store.settings.liquidGlassEnabled}
                       onRefresh={(force) => void store.refreshLocalTracks(force)}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onPlayNext={(track) => void store.enqueueNext([track])}
+                      onAddToQueue={(track) => void store.appendToQueue([track])}
                       onToggleSave={(track) => void store.toggleSaveTrack(track)}
                       onGoSearch={() => handleSelectTab('search')}
                       t={store.t}
@@ -392,6 +399,8 @@ function AppInner() {
                       onPlatformChange={setSearchPlatform}
                       onSearch={(q, p) => void runSearch(q, p)}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onPlayNext={(track) => void store.enqueueNext([track])}
+                      onAddToQueue={(track) => void store.appendToQueue([track])}
                       onDownload={(track) => void store.enqueueDownloads([track])}
                       onDownloadBatch={(tracks) => void store.enqueueDownloads(tracks)}
                       onToggleSave={(track) => void store.toggleSaveTrack(track)}
@@ -413,6 +422,8 @@ function AppInner() {
                       saved={store.saved}
                       currentTrackId={currentTrackId}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onPlayNext={(track) => void store.enqueueNext([track])}
+                      onAddToQueue={(track) => void store.appendToQueue([track])}
                       onDownload={(track) => void store.enqueueDownloads([track])}
                       onDownloadAll={(tracks) => void store.enqueueDownloads(tracks)}
                       onUnsave={(track) => void store.toggleSaveTrack(track)}
@@ -474,6 +485,9 @@ function AppInner() {
             onToggleSave={(track) => void store.toggleSaveTrack(track)}
             onDownload={(track) => void store.enqueueDownloads([track])}
             onOpenDetail={() => store.setDetailOpen(true)}
+            queueOpen={store.queueOpen}
+            onToggleQueue={() => store.setQueueOpen((prev) => !prev)}
+            onChangePlayMode={(m) => void store.setPlayMode(m)}
             t={store.t}
           />
         </div>
@@ -518,9 +532,28 @@ function AppInner() {
           onRetry={handleRetry}
           onResync={() => void store.resyncSources()}
           onOpenLogin={handleOpenLogin}
+          queueOpen={store.queueOpen}
+          onToggleQueue={() => store.setQueueOpen((prev) => !prev)}
+          onChangePlayMode={(m) => void store.setPlayMode(m)}
           t={store.t}
         />
       )}
+
+      <QueueDrawer
+        open={store.queueOpen}
+        tracks={store.queue}
+        queueIndex={store.queueIndex}
+        currentTrack={store.player.track}
+        isPlaying={store.player.status === 'playing'}
+        liquidGlassEnabled={store.settings.liquidGlassEnabled}
+        reduceMotion={store.settings.reduceMotion}
+        onClose={() => store.setQueueOpen(false)}
+        onJump={(idx) => void store.jumpToQueueIndex(idx)}
+        onReorder={(from, to) => void store.reorderQueue(from, to)}
+        onRemove={(idx) => void store.removeQueueItem(idx)}
+        onClear={() => void store.clearQueue()}
+        t={store.t}
+      />
 
       <ToastStack toasts={store.toasts} />
     </div>

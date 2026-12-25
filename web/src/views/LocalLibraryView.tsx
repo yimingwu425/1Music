@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { HardDrive, Heart, Music, Play, RefreshCw } from 'lucide-react';
+import { HardDrive, Heart, ListPlus, ListStart, Music, Play, RefreshCw } from 'lucide-react';
 import { bestQuality, formatTime, qualityLabel, type Track } from '../api/client';
 import type { TranslationKey } from '../i18n';
 import { LiquidGlassSurface } from '../components/LiquidGlass';
@@ -12,6 +12,8 @@ interface LocalLibraryViewProps {
   liquidGlassEnabled: boolean;
   onRefresh: (forceScan: boolean) => void;
   onPlay: (track: Track, queue: Track[]) => void;
+  onPlayNext: (track: Track) => void;
+  onAddToQueue: (track: Track) => void;
   onToggleSave: (track: Track) => void;
   onGoSearch: () => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
@@ -25,6 +27,8 @@ export function LocalLibraryView({
   liquidGlassEnabled,
   onRefresh,
   onPlay,
+  onPlayNext,
+  onAddToQueue,
   onToggleSave,
   onGoSearch,
   t,
@@ -141,6 +145,26 @@ export function LocalLibraryView({
                     aria-label={t('track.play')}
                   >
                     <Play size={15} strokeWidth={1.9} fill="currentColor" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onPlayNext(track)}
+                    title={t('track.playNext')}
+                    aria-label={t('track.playNext')}
+                    data-testid="track-play-next-btn"
+                  >
+                    <ListStart size={15} strokeWidth={1.75} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onAddToQueue(track)}
+                    title={t('track.addToQueue')}
+                    aria-label={t('track.addToQueue')}
+                    data-testid="track-add-queue-btn"
+                  >
+                    <ListPlus size={15} strokeWidth={1.75} />
                   </button>
                   <button
                     type="button"

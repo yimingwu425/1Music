@@ -11,7 +11,11 @@ import {
   ChevronDown,
   Download,
   Heart,
+  ListMusic,
   Music,
+  Repeat,
+  Repeat1,
+  Shuffle,
   SkipBack,
   SkipForward,
   Volume1,
@@ -22,6 +26,7 @@ import {
   formatTime,
   qualityLabel,
   type AppMode,
+  type PlayMode,
   type PlayerSnapshot,
   type Quality,
   type StreamingPlatform,
@@ -126,6 +131,9 @@ export interface PlayDetailViewProps {
   onRetry: () => void;
   onResync: () => void;
   onOpenLogin: (platform: StreamingPlatform) => void;
+  queueOpen: boolean;
+  onToggleQueue: () => void;
+  onChangePlayMode: (mode: PlayMode) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
@@ -155,6 +163,9 @@ export function PlayDetailView({
   onRetry,
   onResync,
   onOpenLogin,
+  queueOpen,
+  onToggleQueue,
+  onChangePlayMode,
   t,
 }: PlayDetailViewProps) {
   const track = player.track;
@@ -339,6 +350,17 @@ export function PlayDetailView({
         : `${qualityLabel(displayQuality)} · ${t(`search.platform.${track.source}` as TranslationKey)}`;
   const heroHidden = hiddenKeys.has('detail-hero-artwork');
   const safeBgUrl = track.picUrl ? `url("${track.picUrl.replace(/"/g, '\\"')}")` : undefined;
+  const isShuffle = player.playMode === 'shuffle';
+  const isSingleLoop = player.playMode === 'singleloop';
+  const isRepeatActive = player.playMode === 'listloop' || isSingleLoop;
+
+  const handleToggleShuffle = () => {
+    onChangePlayMode(isShuffle ? 'listloop' : 'shuffle');
+  };
+
+  const handleCycleRepeat = () => {
+    onChangePlayMode(player.playMode === 'listloop' ? 'singleloop' : 'listloop');
+  };
 
   return (
     <div
@@ -465,6 +487,22 @@ export function PlayDetailView({
                   <Download size={16} strokeWidth={1.9} />
                 </button>
               )}
+              <button
+                type="button"
+                className={`detail-pill-icon queue-trigger-btn${queueOpen ? ' active' : ''}`}
+                onClick={onToggleQueue}
+                title={t('player.queue')}
+                aria-label={t('player.queue')}
+                aria-expanded={queueOpen}
+                data-testid="detail-queue-btn"
+              >
+                <ListMusic size={16} strokeWidth={1.9} />
+                {player.queueLen > 0 && (
+                  <span className="queue-badge tabular" data-testid="detail-queue-badge">
+                    {player.queueLen > 99 ? '99+' : player.queueLen}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 
@@ -495,6 +533,18 @@ export function PlayDetailView({
           <div className="detail-transport">
             <button
               type="button"
+              className={`detail-transport-btn mode-btn${isShuffle ? ' active' : ''}`}
+              onClick={handleToggleShuffle}
+              aria-label={t('player.shuffle')}
+              aria-pressed={isShuffle}
+              title={t('player.mode.shuffle')}
+              data-testid="detail-shuffle-btn"
+            >
+              <Shuffle size={19} strokeWidth={1.85} />
+            </button>
+
+            <button
+              type="button"
               className="detail-transport-btn"
               onClick={onPrev}
               aria-label="Previous"
@@ -519,6 +569,27 @@ export function PlayDetailView({
               aria-label="Next"
             >
               <SkipForward size={26} strokeWidth={1.6} fill="currentColor" />
+            </button>
+
+            <button
+              type="button"
+              className={`detail-transport-btn mode-btn${isRepeatActive ? ' active' : ''}`}
+              onClick={handleCycleRepeat}
+              aria-label={
+                isSingleLoop ? t('player.mode.singleloop') : t('player.mode.listloop')
+              }
+              aria-pressed={isRepeatActive}
+              title={
+                isSingleLoop ? t('player.mode.singleloop') : t('player.mode.listloop')
+              }
+              data-testid="detail-repeat-btn"
+              data-mode={player.playMode}
+            >
+              {isSingleLoop ? (
+                <Repeat1 size={19} strokeWidth={1.9} />
+              ) : (
+                <Repeat size={19} strokeWidth={1.85} />
+              )}
             </button>
           </div>
 

@@ -3,7 +3,7 @@ pub mod proxy;
 use crate::local_library::LocalLibrary;
 use crate::models::{
     AppMode, AttemptTrace, FailureCode, LyricBundle, Platform, PlayMode, PlayStatus,
-    PlaybackFailure, PlayerSnapshot, Quality, ServerEvent, Track,
+    PlaybackFailure, PlayerSnapshot, Quality, QueueSnapshot, ServerEvent, Track,
 };
 use crate::platforms;
 use crate::player::proxy::StreamProxy;
@@ -74,6 +74,187 @@ impl PlayerManager {
         let _ = self.events.send(ServerEvent::Player(snap));
     }
 
+    fn broadcast_queue_updated(&self) {
+        let _ = self.events.send(ServerEvent::QueueUpdated);
+    }
+
+    pub fn queue_snapshot(&self) -> QueueSnapshot {
+        let q = self.queue.read_or_recover();
+        let st = self.state.read_or_recover();
+        QueueSnapshot {
+            queue_len: q.len(),
+            queue_index: if q.is_empty() {
+                0
+            } else {
+                st.queue_index.min(q.len() - 1)
+            },
+            tracks: q.clone(),
+        }
+    }
+
+    pub fn enqueue_next(&self, tracks: Vec<Track>) -> Result<QueueSnapshot, String> {
+        if tracks.is_empty() {
+            return Err("tracks must not be empty".into());
+        }
+        let snap = {
+            let mut q = self.queue.write_or_recover();
+            let mut st = self.state.write_or_recover();
+            if q.is_empty() {
+                q.extend(tracks);
+                st.queue_index = 0;
+            } else {
+                let insert_at = (st.queue_index + 1).min(q.len());
+                q.splice(insert_at..insert_at, tracks);
+            }
+            st.queue_len = q.len();
+            QueueSnapshot {
+                tracks: q.clone(),
+                queue_index: st.queue_index,
+                queue_len: st.queue_len,
+            }
+        };
+        self.broadcast_state();
+        self.broadcast_queue_updated();
+        Ok(snap)
+    }
+
+    pub fn append_queue(&self, tracks: Vec<Track>) -> Result<QueueSnapshot, String> {
+        if tracks.is_empty() {
+            return Err("tracks must not be empty".into());
+        }
+        let snap = {
+            let mut q = self.queue.write_or_recover();
+            let mut st = self.state.write_or_recover();
+            let was_empty = q.is_empty();
+            q.extend(tracks);
+            if was_empty {
+                st.queue_index = 0;
+            }
+            st.queue_len = q.len();
+            QueueSnapshot {
+                tracks: q.clone(),
+                queue_index: st.queue_index,
+                queue_len: st.queue_len,
+            }
+        };
+        self.broadcast_state();
+        self.broadcast_queue_updated();
+        Ok(snap)
+    }
+
+    pub fn reorder_queue(
+        &self,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<QueueSnapshot, String> {
+        let snap = {
+            let mut q = self.queue.write_or_recover();
+            let mut st = self.state.write_or_recover();
+            if from_index >= q.len() || to_index >= q.len() {
+                return Err(format!(
+                    "queue index out of bounds: from={from_index}, to={to_index}, len={}",
+                    q.len()
+                ));
+            }
+            if from_index != to_index {
+                let item = q.remove(from_index);
+                q.insert(to_index, item);
+                if st.queue_index == from_index {
+                    st.queue_index = to_index;
+                } else if from_index < st.queue_index && to_index >= st.queue_index {
+                    st.queue_index -= 1;
+                } else if from_index > st.queue_index && to_index <= st.queue_index {
+                    st.queue_index += 1;
+                }
+            }
+            st.queue_len = q.len();
+            QueueSnapshot {
+                tracks: q.clone(),
+                queue_index: st.queue_index,
+                queue_len: st.queue_len,
+            }
+        };
+        self.broadcast_state();
+        self.broadcast_queue_updated();
+        Ok(snap)
+    }
+
+    pub fn remove_queue_item(&self, index: usize) -> Result<QueueSnapshot, String> {
+        let snap = {
+            let mut q = self.queue.write_or_recover();
+            let mut st = self.state.write_or_recover();
+            if index >= q.len() {
+                return Err(format!(
+                    "queue index out of bounds: index={index}, len={}",
+                    q.len()
+                ));
+            }
+            q.remove(index);
+            st.queue_len = q.len();
+            if q.is_empty() {
+                st.queue_index = 0;
+            } else if index < st.queue_index {
+                st.queue_index -= 1;
+            } else if st.queue_index >= q.len() {
+                st.queue_index = q.len() - 1;
+            }
+            QueueSnapshot {
+                tracks: q.clone(),
+                queue_index: st.queue_index,
+                queue_len: st.queue_len,
+            }
+        };
+        self.broadcast_state();
+        self.broadcast_queue_updated();
+        Ok(snap)
+    }
+
+    pub fn clear_queue(&self) -> QueueSnapshot {
+        let snap = {
+            let mut q = self.queue.write_or_recover();
+            let mut st = self.state.write_or_recover();
+            let is_active = st.status != PlayStatus::Idle && st.track.is_some();
+            if is_active {
+                let active_track = q.get(st.queue_index).cloned().or_else(|| st.track.clone());
+                q.clear();
+                if let Some(track) = active_track {
+                    q.push(track);
+                }
+                st.queue_index = 0;
+                st.queue_len = q.len();
+            } else {
+                q.clear();
+                st.queue_index = 0;
+                st.queue_len = 0;
+            }
+            QueueSnapshot {
+                tracks: q.clone(),
+                queue_index: st.queue_index,
+                queue_len: st.queue_len,
+            }
+        };
+        self.broadcast_state();
+        self.broadcast_queue_updated();
+        snap
+    }
+
+    pub async fn jump_to_queue_index(
+        self: &Arc<Self>,
+        index: usize,
+    ) -> Result<PlayerSnapshot, String> {
+        let track = {
+            let q = self.queue.read_or_recover();
+            if index >= q.len() {
+                return Err(format!(
+                    "queue index out of bounds: index={index}, len={}",
+                    q.len()
+                ));
+            }
+            q[index].clone()
+        };
+        Ok(self.play_track_at(track, None, None, Some(index)).await)
+    }
+
     fn update_resolving_label(&self, seq: u64, label: &str) {
         if self.play_seq.load(Ordering::SeqCst) == seq {
             {
@@ -90,6 +271,17 @@ impl PlayerManager {
         queue: Option<Vec<Track>>,
         preferred_quality: Option<Quality>,
     ) -> PlayerSnapshot {
+        self.play_track_at(track, queue, preferred_quality, None)
+            .await
+    }
+
+    async fn play_track_at(
+        self: &Arc<Self>,
+        track: Track,
+        queue: Option<Vec<Track>>,
+        preferred_quality: Option<Quality>,
+        target_index: Option<usize>,
+    ) -> PlayerSnapshot {
         let seq = self.play_seq.fetch_add(1, Ordering::SeqCst) + 1;
         tracing::info!(
             seq,
@@ -99,17 +291,22 @@ impl PlayerManager {
             "starting playback resolution"
         );
 
+        let mut queue_changed = false;
         if let Some(q) = queue {
             if !q.is_empty() {
                 *self.queue.write_or_recover() = q;
+                queue_changed = true;
             }
         }
         let (queue_index, queue_len) = {
             let mut q = self.queue.write_or_recover();
-            if let Some(pos) = q.iter().position(|t| t.id == track.id) {
+            if let Some(idx) = target_index.filter(|&i| i < q.len() && q[i].id == track.id) {
+                (idx, q.len())
+            } else if let Some(pos) = q.iter().position(|t| t.id == track.id) {
                 (pos, q.len())
             } else {
                 q.push(track.clone());
+                queue_changed = true;
                 (q.len() - 1, q.len())
             }
         };
@@ -130,6 +327,9 @@ impl PlayerManager {
             st.queue_len = queue_len;
         }
         self.broadcast_state();
+        if queue_changed {
+            self.broadcast_queue_updated();
+        }
 
         // Spawn parallel lyric + cover enrichment
         let lyric_self = self.clone();
@@ -502,7 +702,7 @@ impl PlayerManager {
     }
 
     pub async fn skip_next(self: &Arc<Self>) -> PlayerSnapshot {
-        let next_track = {
+        let next_entry = {
             let q = self.queue.read_or_recover();
             if q.is_empty() {
                 return self.snapshot();
@@ -520,17 +720,17 @@ impl PlayerManager {
                 }
                 _ => (st.queue_index + 1) % q.len(),
             };
-            q.get(idx).cloned()
+            q.get(idx).cloned().map(|track| (idx, track))
         };
-        if let Some(track) = next_track {
-            self.play_track(track, None, None).await
+        if let Some((idx, track)) = next_entry {
+            self.play_track_at(track, None, None, Some(idx)).await
         } else {
             self.snapshot()
         }
     }
 
     pub async fn skip_prev(self: &Arc<Self>) -> PlayerSnapshot {
-        let prev_track = {
+        let prev_entry = {
             let q = self.queue.read_or_recover();
             if q.is_empty() {
                 return self.snapshot();
@@ -541,10 +741,10 @@ impl PlayerManager {
             } else {
                 st.queue_index - 1
             };
-            q.get(idx).cloned()
+            q.get(idx).cloned().map(|track| (idx, track))
         };
-        if let Some(track) = prev_track {
-            self.play_track(track, None, None).await
+        if let Some((idx, track)) = prev_entry {
+            self.play_track_at(track, None, None, Some(idx)).await
         } else {
             self.snapshot()
         }
@@ -714,5 +914,218 @@ impl PlayerManager {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::QualityInfo;
+
+    fn make_track(id: &str, name: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            source: Platform::Local,
+            songmid: id.to_string(),
+            name: name.to_string(),
+            singer: "Artist".to_string(),
+            album_name: "Album".to_string(),
+            album_id: "alb".to_string(),
+            interval: "03:00".to_string(),
+            duration_secs: 180.0,
+            pic_url: None,
+            qualities: vec![QualityInfo {
+                quality: Quality::Flac,
+                size: None,
+                hash: None,
+            }],
+            hash: None,
+            copyright_id: None,
+            str_media_mid: None,
+            song_id: None,
+            lrc_url: None,
+            local_path: None,
+            plugin_id: None,
+        }
+    }
+
+    fn make_player() -> (
+        tempfile::TempDir,
+        Arc<PlayerManager>,
+        broadcast::Receiver<ServerEvent>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            Arc::new(Storage::open(&dir.path().join("1music.db"), dir.path().join("dl")).unwrap());
+        let client = Client::new();
+        let (tx, rx) = broadcast::channel(64);
+        let sources = SourceManager::new(client.clone(), storage.clone(), tx.clone());
+        let resolvers = ResolverManager::new(storage.clone(), tx.clone());
+        let plugins = PluginManager::new(storage.clone(), tx.clone());
+        let local_library = LocalLibrary::new(storage.clone());
+        let streaming = StreamingManager::new(client.clone(), storage.clone(), tx.clone());
+        let proxy = StreamProxy::new(client.clone());
+        let player = PlayerManager::new(
+            client,
+            storage,
+            sources,
+            resolvers,
+            plugins,
+            local_library,
+            streaming,
+            proxy,
+            tx,
+        );
+        (dir, player, rx)
+    }
+
+    #[test]
+    fn enqueue_next_and_append_update_queue_and_emit_events() {
+        let (_dir, player, mut rx) = make_player();
+        let t1 = make_track("t1", "One");
+        let t2 = make_track("t2", "Two");
+        let t3 = make_track("t3", "Three");
+        let t4 = make_track("t4", "Four");
+
+        // Empty tracks rejected
+        assert!(player.enqueue_next(vec![]).is_err());
+        assert!(player.append_queue(vec![]).is_err());
+
+        // Append into empty queue
+        let q = player.append_queue(vec![t1.clone(), t3.clone()]).unwrap();
+        assert_eq!(q.tracks.len(), 2);
+        assert_eq!(q.queue_index, 0);
+        assert_eq!(q.queue_len, 2);
+
+        // Enqueue next inserts right after queue_index (0 -> index 1)
+        let q = player.enqueue_next(vec![t2.clone()]).unwrap();
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1", "t2", "t3"]);
+        assert_eq!(q.queue_index, 0);
+        assert_eq!(q.queue_len, 3);
+
+        // Append adds to end
+        let q = player.append_queue(vec![t4.clone()]).unwrap();
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1", "t2", "t3", "t4"]);
+
+        // Verify QueueUpdated events were emitted
+        let mut saw_queue_updated = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, ServerEvent::QueueUpdated) {
+                saw_queue_updated += 1;
+            }
+        }
+        assert_eq!(saw_queue_updated, 3);
+    }
+
+    #[test]
+    fn reorder_reconciles_queue_index_across_all_directions() {
+        let (_dir, player, _rx) = make_player();
+        let tracks = vec![
+            make_track("a", "A"),
+            make_track("b", "B"),
+            make_track("c", "C"),
+            make_track("d", "D"),
+        ];
+        player.append_queue(tracks).unwrap();
+        // Set active index to 1 ("b")
+        player.state.write_or_recover().queue_index = 1;
+
+        // Move item before active (0 -> 2): active shifts left to 0
+        let q = player.reorder_queue(0, 2).unwrap();
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "a", "d"]);
+        assert_eq!(q.queue_index, 0);
+        assert_eq!(q.tracks[q.queue_index].id, "b");
+
+        // Move active item itself (0 -> 2): active follows to 2
+        let q = player.reorder_queue(0, 2).unwrap();
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["c", "a", "b", "d"]);
+        assert_eq!(q.queue_index, 2);
+        assert_eq!(q.tracks[q.queue_index].id, "b");
+
+        // Move item after active to before active (3 -> 1): active shifts right to 3
+        let q = player.reorder_queue(3, 1).unwrap();
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["c", "d", "a", "b"]);
+        assert_eq!(q.queue_index, 3);
+        assert_eq!(q.tracks[q.queue_index].id, "b");
+
+        // Out-of-bounds rejected
+        assert!(player.reorder_queue(0, 4).is_err());
+        assert!(player.reorder_queue(4, 0).is_err());
+    }
+
+    #[test]
+    fn remove_and_clear_reconcile_queue_index() {
+        let (_dir, player, _rx) = make_player();
+        let tracks = vec![
+            make_track("a", "A"),
+            make_track("b", "B"),
+            make_track("c", "C"),
+            make_track("d", "D"),
+        ];
+        player.append_queue(tracks).unwrap();
+        {
+            let mut st = player.state.write_or_recover();
+            st.status = PlayStatus::Playing;
+            st.track = Some(make_track("c", "C"));
+            st.queue_index = 2;
+        }
+
+        // Remove item before active (index 0): active shifts left to 1
+        let q = player.remove_queue_item(0).unwrap();
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "d"]);
+        assert_eq!(q.queue_index, 1);
+        assert_eq!(q.tracks[q.queue_index].id, "c");
+
+        // Remove item after active (index 2): active stays 1
+        let q = player.remove_queue_item(2).unwrap();
+        let ids: Vec<&str> = q.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c"]);
+        assert_eq!(q.queue_index, 1);
+
+        // Out-of-bounds remove rejected
+        assert!(player.remove_queue_item(5).is_err());
+
+        // Clear while active keeps only currently playing track
+        let q = player.clear_queue();
+        assert_eq!(q.tracks.len(), 1);
+        assert_eq!(q.tracks[0].id, "c");
+        assert_eq!(q.queue_index, 0);
+        assert_eq!(q.queue_len, 1);
+
+        // Clear while idle empties the entire queue
+        {
+            let mut st = player.state.write_or_recover();
+            st.status = PlayStatus::Idle;
+            st.track = None;
+        }
+        let q = player.clear_queue();
+        assert!(q.tracks.is_empty());
+        assert_eq!(q.queue_index, 0);
+        assert_eq!(q.queue_len, 0);
+    }
+
+    #[tokio::test]
+    async fn jump_to_queue_index_preserves_queue_and_rejects_oob() {
+        let (_dir, player, _rx) = make_player();
+        let tracks = vec![
+            make_track("a", "A"),
+            make_track("b", "B"),
+            make_track("c", "C"),
+        ];
+        player.append_queue(tracks).unwrap();
+
+        assert!(player.jump_to_queue_index(3).await.is_err());
+
+        let snap = player.jump_to_queue_index(2).await.unwrap();
+        assert_eq!(snap.queue_index, 2);
+        assert_eq!(snap.queue_len, 3);
+        assert_eq!(snap.track.as_ref().map(|t| t.id.as_str()), Some("c"));
+        assert_eq!(player.queue_snapshot().tracks.len(), 3);
     }
 }

@@ -437,7 +437,7 @@ button:disabled {
 
 .track-row {
   display: grid;
-  grid-template-columns: 28px 44px minmax(0, 1.5fr) minmax(0, 1fr) 86px 54px 104px;
+  grid-template-columns: 28px 44px minmax(0, 1.5fr) minmax(0, 1fr) 86px 54px auto;
   align-items: center;
   gap: 12px;
   padding: 9px 12px;
@@ -1476,7 +1476,7 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 32px;
+  gap: 18px;
 }
 
 .detail-transport-btn {
@@ -1656,7 +1656,7 @@ button:disabled {
 }
 
 .track-row.no-check {
-  grid-template-columns: 44px minmax(0, 1.5fr) minmax(0, 1fr) 86px 54px 104px;
+  grid-template-columns: 44px minmax(0, 1.5fr) minmax(0, 1fr) 86px 54px auto;
 }
 
 .download-error-msg {
@@ -1690,10 +1690,10 @@ button:disabled {
     display: none;
   }
   .track-row {
-    grid-template-columns: 24px 40px minmax(0, 1fr) 76px 96px;
+    grid-template-columns: 24px 40px minmax(0, 1fr) 76px auto;
   }
   .track-row.no-check {
-    grid-template-columns: 40px minmax(0, 1fr) 76px 96px;
+    grid-template-columns: 40px minmax(0, 1fr) 76px auto;
   }
   .track-album, .track-duration {
     display: none;
@@ -2788,6 +2788,360 @@ button:disabled {
   gap: 8px;
   font-size: 13.5px;
   font-weight: 600;
+}
+
+/* ==========================================================================
+   Playback Mode Toggles & Queue Trigger Badge
+   ========================================================================== */
+.transport-btn.mode-btn {
+  width: 28px;
+  height: 28px;
+  opacity: 0.56;
+  position: relative;
+}
+
+.transport-btn.mode-btn.active {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.transport-btn.mode-btn.active::after {
+  content: '';
+  position: absolute;
+  bottom: 2px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: currentColor;
+  transform: translateX(-50%);
+}
+
+.detail-transport-btn.mode-btn {
+  width: 40px;
+  height: 40px;
+  color: rgb(255 255 255 / 0.54);
+  position: relative;
+}
+
+.detail-transport-btn.mode-btn.active {
+  color: #ffffff;
+}
+
+.detail-transport-btn.mode-btn.active::after {
+  content: '';
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--accent-focus, #8ca5ff);
+  transform: translateX(-50%);
+}
+
+.queue-trigger-btn {
+  position: relative;
+}
+
+.queue-badge {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--control-active);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 15px;
+  text-align: center;
+  pointer-events: none;
+  box-shadow: 0 2px 6px rgb(15 23 42 / 0.24);
+}
+
+/* ==========================================================================
+   Slide-Over Up Next Queue Drawer
+   ========================================================================== */
+@keyframes queueBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes queueDrawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.queue-drawer-layer {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-modal) + 20);
+  display: flex;
+  justify-content: flex-end;
+  padding: 14px;
+}
+
+.queue-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgb(6 10 18 / 0.36);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  animation: queueBackdropIn 180ms ease;
+}
+
+.queue-drawer-layer.reduce-motion .queue-drawer-backdrop,
+.queue-drawer.reduce-motion {
+  animation: none;
+}
+
+.queue-drawer {
+  position: relative;
+  z-index: 1;
+  width: min(390px, calc(100vw - 28px));
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-modal);
+  background: var(--surface-glass-lens);
+  border: 1px solid var(--edge-specular);
+  box-shadow: var(--shadow-modal);
+  backdrop-filter: blur(28px) saturate(165%);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+  color: var(--text);
+  overflow: hidden;
+  animation: queueDrawerSlideIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.queue-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 16px 16px 12px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.queue-drawer-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.queue-drawer-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.queue-count-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--status-bg);
+  color: var(--status-fg);
+}
+
+.queue-drawer-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.queue-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: var(--r-pill);
+}
+
+.queue-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 12px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.queue-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.queue-section-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted-quiet);
+}
+
+.queue-section-count {
+  font-size: 10.5px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--subtle);
+  color: var(--muted);
+}
+
+.queue-now-playing {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 14px;
+  background: var(--selection-bg);
+  border: 1px solid var(--line-strong);
+}
+
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background 120ms ease, opacity 120ms ease;
+  border: 1px solid transparent;
+}
+
+.queue-item:hover,
+.queue-item:focus-visible {
+  background: var(--surface-hover-row);
+  outline: none;
+}
+
+.queue-item:focus-visible {
+  border-color: var(--accent-focus);
+}
+
+.queue-item.dragging {
+  opacity: 0.45;
+}
+
+.queue-item.drag-over {
+  border-color: var(--accent);
+  background: var(--selection-bg);
+}
+
+.queue-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted-quiet);
+  cursor: grab;
+  flex-shrink: 0;
+}
+
+.queue-item-cover {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--subtle);
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.queue-item-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.queue-item-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.queue-item-title {
+  font-size: 13px;
+  font-weight: 580;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.queue-item-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+
+.queue-item-duration {
+  font-size: 11px;
+  color: var(--muted-quiet);
+  flex-shrink: 0;
+}
+
+.queue-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.queue-action-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.queue-action-btn.danger:hover:not(:disabled) {
+  color: var(--error-fg);
+}
+
+.queue-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--muted);
+  text-align: center;
+  padding: 40px 20px;
+  font-size: 13px;
+}
+
+.queue-up-next-empty {
+  margin: 4px 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
 }
 
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
-import { Check, Download, Heart, Loader2, Music, Play, Search } from 'lucide-react';
+import { Check, Download, Heart, ListPlus, ListStart, Loader2, Music, Play, Search } from 'lucide-react';
 import {
   bestQuality,
   formatTime,
@@ -28,6 +28,8 @@ export interface SearchViewProps {
   onPlatformChange: (platform: Platform | 'all') => void;
   onSearch: (q?: string, nextPlatform?: Platform | 'all') => void;
   onPlay: (track: Track, queue: Track[]) => void;
+  onPlayNext: (track: Track) => void;
+  onAddToQueue: (track: Track) => void;
   onDownload: (track: Track) => void;
   onDownloadBatch: (tracks: Track[]) => void;
   onToggleSave: (track: Track) => void;
@@ -50,6 +52,8 @@ export function SearchView({
   onPlatformChange,
   onSearch,
   onPlay,
+  onPlayNext,
+  onAddToQueue,
   onDownload,
   onDownloadBatch,
   onToggleSave,
@@ -318,6 +322,26 @@ export function SearchView({
                     data-testid="track-play-btn"
                   >
                     <Play size={15} strokeWidth={1.9} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onPlayNext(track)}
+                    title={t('track.playNext')}
+                    aria-label={t('track.playNext')}
+                    data-testid="track-play-next-btn"
+                  >
+                    <ListStart size={15} strokeWidth={1.75} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onAddToQueue(track)}
+                    title={t('track.addToQueue')}
+                    aria-label={t('track.addToQueue')}
+                    data-testid="track-add-queue-btn"
+                  >
+                    <ListPlus size={15} strokeWidth={1.75} />
                   </button>
                   {allowDownload && (
                     <button
