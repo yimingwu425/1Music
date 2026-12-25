@@ -5,6 +5,7 @@ import {
   type AppSettings,
   type Appearance,
   type DownloadTask,
+  type PlayMode,
   type PlayerSnapshot,
   type PluginSummary,
   type Quality,
@@ -135,6 +136,9 @@ export function useAppStore() {
   const [openApiUrl, setOpenApiUrl] = useState<string>('http://127.0.0.1:23330');
   const [openApiToken, setOpenApiToken] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [queue, setQueue] = useState<Track[]>([]);
+  const [queueIndex, setQueueIndex] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [localProgress, setLocalProgress] = useState(0);
   const [localDuration, setLocalDuration] = useState(0);
@@ -211,6 +215,16 @@ export function useAppStore() {
     }
   }, []);
 
+  const refreshQueue = useCallback(async () => {
+    try {
+      const res = await api.getQueue();
+      setQueue(res.tracks);
+      setQueueIndex(res.queueIndex);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const localScanSeqRef = useRef(0);
 
   const refreshLocalTracks = useCallback(
@@ -255,6 +269,10 @@ export function useAppStore() {
         setPlayer(data.player);
         setLocalProgress(data.player.progress || 0);
         setLocalDuration(data.player.duration || 0);
+        setQueueIndex(data.player.queueIndex || 0);
+        if (data.player.queueLen > 0) {
+          void refreshQueue();
+        }
         setSources(data.sources);
         if (data.sourceList) setSourceList(data.sourceList);
         if (data.resolvers) setResolvers(data.resolvers);
@@ -275,6 +293,7 @@ export function useAppStore() {
           case 'player': {
             const snap = event.payload;
             setPlayer(snap);
+            setQueueIndex(snap.queueIndex);
             if (snap.status === 'failed' && snap.failure) {
               const sig = `${snap.track?.id ?? ''}:${snap.failure.code}:${snap.failure.attempts.length}`;
               if (sig !== lastFailureIdRef.current) {
@@ -338,6 +357,9 @@ export function useAppStore() {
           case 'accounts_updated':
             void refreshStreamingAccounts();
             break;
+          case 'queue_updated':
+            void refreshQueue();
+            break;
         }
       } catch {
         // ignore malformed SSE
@@ -355,6 +377,7 @@ export function useAppStore() {
     refreshPlugins,
     refreshSourcesList,
     refreshStreamingAccounts,
+    refreshQueue,
   ]);
 
   // HTMLAudioElement lifecycle, Web Audio reactive bridge & MediaSession sync
@@ -503,12 +526,18 @@ export function useAppStore() {
     }
   }, [player.status, player.track, pushToast]);
 
-  // Global keyboard shortcuts (Esc closes PlayDetail, Space toggles play when not typing/interacting)
+  // Global keyboard shortcuts (Esc closes QueueDrawer before PlayDetail, Space toggles play when not typing/interacting)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && detailOpen) {
-        setDetailOpen(false);
-        return;
+      if (e.key === 'Escape') {
+        if (queueOpen) {
+          setQueueOpen(false);
+          return;
+        }
+        if (detailOpen) {
+          setDetailOpen(false);
+          return;
+        }
       }
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
@@ -529,7 +558,129 @@ export function useAppStore() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [detailOpen, player.track, togglePlayPause]);
+  }, [queueOpen, detailOpen, player.track, togglePlayPause]);
+
+  // Refresh queue whenever the drawer is opened
+  useEffect(() => {
+    if (!queueOpen) return;
+    let cancelled = false;
+    api
+      .getQueue()
+      .then((res) => {
+        if (cancelled) return;
+        setQueue(res.tracks);
+        setQueueIndex(res.queueIndex);
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [queueOpen]);
+
+  const setPlayMode = useCallback(
+    async (mode: PlayMode) => {
+      setPlayer((p) => ({ ...p, playMode: mode }));
+      try {
+        const snap = await api.playerCommand('mode', { playMode: mode });
+        setPlayer(snap);
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const enqueueNext = useCallback(
+    async (tracks: Track[]) => {
+      if (tracks.length === 0) return;
+      try {
+        const res = await api.enqueueNext(tracks);
+        setQueue(res.tracks);
+        setQueueIndex(res.queueIndex);
+        setPlayer((p) => ({ ...p, queueIndex: res.queueIndex, queueLen: res.queueLen }));
+        const label = tracks.length === 1 ? tracks[0].name : t('queue.trackCount', { n: tracks.length });
+        pushToast(t('track.addedPlayNextToast', { name: label }));
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast, t],
+  );
+
+  const appendToQueue = useCallback(
+    async (tracks: Track[]) => {
+      if (tracks.length === 0) return;
+      try {
+        const res = await api.appendQueue(tracks);
+        setQueue(res.tracks);
+        setQueueIndex(res.queueIndex);
+        setPlayer((p) => ({ ...p, queueIndex: res.queueIndex, queueLen: res.queueLen }));
+        const label = tracks.length === 1 ? tracks[0].name : t('queue.trackCount', { n: tracks.length });
+        pushToast(t('track.addedToQueueToast', { name: label }));
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast, t],
+  );
+
+  const reorderQueue = useCallback(
+    async (fromIndex: number, toIndex: number) => {
+      if (fromIndex === toIndex) return;
+      try {
+        const res = await api.reorderQueue(fromIndex, toIndex);
+        setQueue(res.tracks);
+        setQueueIndex(res.queueIndex);
+        setPlayer((p) => ({ ...p, queueIndex: res.queueIndex, queueLen: res.queueLen }));
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const removeQueueItem = useCallback(
+    async (index: number) => {
+      try {
+        const res = await api.removeQueueItem(index);
+        setQueue(res.tracks);
+        setQueueIndex(res.queueIndex);
+        setPlayer((p) => ({ ...p, queueIndex: res.queueIndex, queueLen: res.queueLen }));
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const clearQueue = useCallback(async () => {
+    try {
+      const res = await api.clearQueue();
+      setQueue(res.tracks);
+      setQueueIndex(res.queueIndex);
+      setPlayer((p) => ({ ...p, queueIndex: res.queueIndex, queueLen: res.queueLen }));
+      pushToast(t('queue.clearedToast'));
+    } catch (err) {
+      pushToast(String(err), 'error');
+    }
+  }, [pushToast, t]);
+
+  const jumpToQueueIndex = useCallback(
+    async (index: number) => {
+      lastFailureIdRef.current = '';
+      audioReactiveEngine.resumeIfSuspended();
+      try {
+        const snap = await api.jumpQueue(index);
+        setPlayer(snap);
+        setQueueIndex(snap.queueIndex);
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [pushToast],
+  );
 
   const seekTo = useCallback(async (secs: number) => {
     const audio = audioRef.current;
@@ -808,6 +959,18 @@ export function useAppStore() {
     togglePlayPause,
     seekTo,
     setVolume,
+    setPlayMode,
+    queue,
+    queueIndex,
+    queueOpen,
+    setQueueOpen,
+    refreshQueue,
+    enqueueNext,
+    appendToQueue,
+    reorderQueue,
+    removeQueueItem,
+    clearQueue,
+    jumpToQueueIndex,
     sources,
     sourceList,
     resyncSources,

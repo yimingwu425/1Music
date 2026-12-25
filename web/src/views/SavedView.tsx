@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Download, Heart, Music, Play } from 'lucide-react';
+import { Download, Heart, ListPlus, ListStart, Music, Play } from 'lucide-react';
 import {
   bestQuality,
   canDownloadTrack,
@@ -15,6 +15,8 @@ export interface SavedViewProps {
   saved: Track[];
   currentTrackId: string | null;
   onPlay: (track: Track, queue: Track[]) => void;
+  onPlayNext: (track: Track) => void;
+  onAddToQueue: (track: Track) => void;
   onDownload: (track: Track) => void;
   onDownloadAll: (tracks: Track[]) => void;
   onUnsave: (track: Track) => void;
@@ -27,6 +29,8 @@ export function SavedView({
   saved,
   currentTrackId,
   onPlay,
+  onPlayNext,
+  onAddToQueue,
   onDownload,
   onDownloadAll,
   onUnsave,
@@ -163,6 +167,26 @@ export function SavedView({
                     data-testid="track-play-btn"
                   >
                     <Play size={15} strokeWidth={1.9} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onPlayNext(track)}
+                    title={t('track.playNext')}
+                    aria-label={t('track.playNext')}
+                    data-testid="track-play-next-btn"
+                  >
+                    <ListStart size={15} strokeWidth={1.75} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onAddToQueue(track)}
+                    title={t('track.addToQueue')}
+                    aria-label={t('track.addToQueue')}
+                    data-testid="track-add-queue-btn"
+                  >
+                    <ListPlus size={15} strokeWidth={1.75} />
                   </button>
                   {allowDownload && (
                     <button

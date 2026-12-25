@@ -1,9 +1,13 @@
 import {
   Download,
   Heart,
+  ListMusic,
   Maximize2,
   MessageSquareQuote,
   Music,
+  Repeat,
+  Repeat1,
+  Shuffle,
   SkipBack,
   SkipForward,
   Volume2,
@@ -14,6 +18,7 @@ import {
   formatTime,
   qualityLabel,
   type AppMode,
+  type PlayMode,
   type PlayerSnapshot,
   type Quality,
   type Track,
@@ -45,6 +50,9 @@ interface PlayBarProps {
   onToggleSave: (track: Track) => void;
   onDownload: (track: Track) => void;
   onOpenDetail: () => void;
+  queueOpen: boolean;
+  onToggleQueue: () => void;
+  onChangePlayMode: (mode: PlayMode) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
@@ -68,6 +76,9 @@ export function PlayBar({
   onToggleSave,
   onDownload,
   onOpenDetail,
+  queueOpen,
+  onToggleQueue,
+  onChangePlayMode,
   t,
 }: PlayBarProps) {
   const { registerAnchor, hiddenKeys } = useSharedArtwork();
@@ -78,6 +89,17 @@ export function PlayBar({
   const badgeText = qualityLabel(player.resolvedQuality ?? playQuality);
   const coverHidden = hiddenKeys.has('mini-player-artwork');
   const allowDownload = canDownloadTrack(track, mode);
+  const isShuffle = player.playMode === 'shuffle';
+  const isSingleLoop = player.playMode === 'singleloop';
+  const isRepeatActive = player.playMode === 'listloop' || isSingleLoop;
+
+  const handleToggleShuffle = () => {
+    onChangePlayMode(isShuffle ? 'listloop' : 'shuffle');
+  };
+
+  const handleCycleRepeat = () => {
+    onChangePlayMode(player.playMode === 'listloop' ? 'singleloop' : 'listloop');
+  };
 
   return (
     <div className="playbar-wrap">
@@ -87,8 +109,20 @@ export function PlayBar({
         className="playbar"
         data-testid="playbar"
       >
-        {/* Left: Pure single-row transport controls with MeloX morph play/pause */}
+        {/* Left: Transport controls with Shuffle, Prev, Play/Pause, Next, Repeat */}
         <div className="playbar-transport">
+          <button
+            type="button"
+            className={`transport-btn mode-btn${isShuffle ? ' active' : ''}`}
+            onClick={handleToggleShuffle}
+            aria-label={t('player.shuffle')}
+            aria-pressed={isShuffle}
+            title={t('player.mode.shuffle')}
+            data-testid="playbar-shuffle-btn"
+          >
+            <Shuffle size={14} strokeWidth={1.85} />
+          </button>
+
           <button
             type="button"
             className="transport-btn"
@@ -115,6 +149,27 @@ export function PlayBar({
             aria-label="Next"
           >
             <SkipForward size={16} strokeWidth={1.7} fill="currentColor" />
+          </button>
+
+          <button
+            type="button"
+            className={`transport-btn mode-btn${isRepeatActive ? ' active' : ''}`}
+            onClick={handleCycleRepeat}
+            aria-label={
+              isSingleLoop ? t('player.mode.singleloop') : t('player.mode.listloop')
+            }
+            aria-pressed={isRepeatActive}
+            title={
+              isSingleLoop ? t('player.mode.singleloop') : t('player.mode.listloop')
+            }
+            data-testid="playbar-repeat-btn"
+            data-mode={player.playMode}
+          >
+            {isSingleLoop ? (
+              <Repeat1 size={14} strokeWidth={1.9} />
+            ) : (
+              <Repeat size={14} strokeWidth={1.85} />
+            )}
           </button>
         </div>
 
@@ -216,6 +271,24 @@ export function PlayBar({
               <Download size={15} strokeWidth={1.8} />
             </button>
           )}
+
+          <button
+            type="button"
+            className={`icon-btn queue-trigger-btn${queueOpen ? ' active' : ''}`}
+            style={{ width: 30, height: 30 }}
+            onClick={onToggleQueue}
+            title={t('player.queue')}
+            aria-label={t('player.queue')}
+            aria-expanded={queueOpen}
+            data-testid="playbar-queue-btn"
+          >
+            <ListMusic size={15} strokeWidth={1.8} />
+            {player.queueLen > 0 && (
+              <span className="queue-badge tabular" data-testid="playbar-queue-badge">
+                {player.queueLen > 99 ? '99+' : player.queueLen}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"

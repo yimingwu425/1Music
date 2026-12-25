@@ -116,12 +116,16 @@ export const zhCN = {
 
   // Track actions
   'track.play': '播放',
+  'track.playNext': '下一首播放',
+  'track.addToQueue': '加入播放队列',
   'track.download': '下载无损',
   'track.save': '收藏',
   'track.unsave': '取消收藏',
   'track.savedToast': '已加入收藏',
   'track.unsavedToast': '已移出收藏',
   'track.downloadQueued': '已加入无损下载队列（{n} 首）',
+  'track.addedPlayNextToast': '已设为下一首播放：{name}',
+  'track.addedToQueueToast': '已加入播放队列：{name}',
 
   // Downloads
   'downloads.title': '下载',
@@ -215,6 +219,24 @@ export const zhCN = {
   'player.closeDetail': '收起歌词页 (Esc / 下拉)',
   'player.noLyrics': '暂无歌词',
   'player.failedTitle': '播放失败',
+  'player.mode.listloop': '列表循环',
+  'player.mode.singleloop': '单曲循环',
+  'player.mode.shuffle': '随机播放',
+  'player.shuffle': '随机播放',
+  'player.repeat': '循环模式',
+  'player.queue': '播放队列',
+  'queue.title': '播放队列',
+  'queue.nowPlaying': '正在播放',
+  'queue.upNext': '接下来播放',
+  'queue.earlier': '队列前面',
+  'queue.clearUpNext': '清空待播',
+  'queue.clearedToast': '已清空待播队列',
+  'queue.empty': '队列中暂无曲目',
+  'queue.upNextEmpty': '暂无待播曲目，可在曲目列表点击“下一首播放”或“加入播放队列”',
+  'queue.moveUp': '上移',
+  'queue.moveDown': '下移',
+  'queue.remove': '从队列移除',
+  'queue.trackCount': '{n} 首',
 } as const;
 
 export type TranslationKey = keyof typeof zhCN;

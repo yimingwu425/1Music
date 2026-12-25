@@ -530,4 +530,124 @@ describe('useAppStore', () => {
     expect(result.current.plugins).toHaveLength(1);
     expect(result.current.plugins[0].id).toBe('com.demo.plugin');
   });
+
+  it('manages playback modes, queue mutations, SSE queue_updated sync, and Escape priority', async () => {
+    const track2: Track = { ...SAMPLE_TRACK, id: 'kw_1002', songmid: '1002', name: '七里香' };
+    const track3: Track = { ...SAMPLE_TRACK, id: 'kw_1003', songmid: '1003', name: '稻香' };
+
+    vi.spyOn(api, 'getQueue').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, track2],
+      queueIndex: 0,
+      queueLen: 2,
+    });
+    vi.spyOn(api, 'enqueueNext').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, track3, track2],
+      queueIndex: 0,
+      queueLen: 3,
+    });
+    vi.spyOn(api, 'appendQueue').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, track3, track2],
+      queueIndex: 0,
+      queueLen: 3,
+    });
+    vi.spyOn(api, 'reorderQueue').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, track2, track3],
+      queueIndex: 0,
+      queueLen: 3,
+    });
+    vi.spyOn(api, 'removeQueueItem').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, track2],
+      queueIndex: 0,
+      queueLen: 2,
+    });
+    vi.spyOn(api, 'clearQueue').mockResolvedValue({
+      tracks: [SAMPLE_TRACK],
+      queueIndex: 0,
+      queueLen: 1,
+    });
+    vi.spyOn(api, 'jumpQueue').mockResolvedValue({
+      ...makeBootstrap().player,
+      status: 'playing',
+      track: track2,
+      queueIndex: 1,
+      queueLen: 2,
+    });
+    vi.spyOn(api, 'playerCommand').mockResolvedValue({
+      ...makeBootstrap().player,
+      playMode: 'shuffle',
+    });
+
+    const { result } = renderHook(() => useAppStore());
+    await waitFor(() => expect(result.current.sources.state).toBe('ready'));
+
+    // Switching playMode sends action: "mode"
+    await act(async () => {
+      await result.current.setPlayMode('shuffle');
+    });
+    expect(api.playerCommand).toHaveBeenCalledWith('mode', { playMode: 'shuffle' });
+    expect(result.current.player.playMode).toBe('shuffle');
+
+    // SSE queue_updated refreshes queue
+    const es = MockEventSource.instances[0];
+    act(() => {
+      es.emit({ type: 'queue_updated' });
+    });
+    await waitFor(() => expect(result.current.queue).toHaveLength(2));
+
+    // Enqueue next & append
+    await act(async () => {
+      await result.current.enqueueNext([track3]);
+    });
+    expect(api.enqueueNext).toHaveBeenCalledWith([track3]);
+    expect(result.current.queue.map((t) => t.id)).toEqual(['kw_1001', 'kw_1003', 'kw_1002']);
+    expect(result.current.player.queueLen).toBe(3);
+
+    await act(async () => {
+      await result.current.appendToQueue([track2]);
+    });
+    expect(api.appendQueue).toHaveBeenCalledWith([track2]);
+
+    // Reorder, remove, jump, clear
+    await act(async () => {
+      await result.current.reorderQueue(1, 2);
+    });
+    expect(api.reorderQueue).toHaveBeenCalledWith(1, 2);
+
+    await act(async () => {
+      await result.current.removeQueueItem(2);
+    });
+    expect(api.removeQueueItem).toHaveBeenCalledWith(2);
+    expect(result.current.queue).toHaveLength(2);
+
+    await act(async () => {
+      await result.current.jumpToQueueIndex(1);
+    });
+    expect(api.jumpQueue).toHaveBeenCalledWith(1);
+    expect(result.current.queueIndex).toBe(1);
+
+    await act(async () => {
+      await result.current.clearQueue();
+    });
+    expect(api.clearQueue).toHaveBeenCalled();
+    expect(result.current.queue).toHaveLength(1);
+
+    // Escape closes QueueDrawer first without closing PlayDetailView
+    act(() => {
+      result.current.setDetailOpen(true);
+      result.current.setQueueOpen(true);
+    });
+    expect(result.current.detailOpen).toBe(true);
+    expect(result.current.queueOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(result.current.queueOpen).toBe(false);
+    expect(result.current.detailOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(result.current.detailOpen).toBe(false);
+  });
 });

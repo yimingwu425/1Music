@@ -124,6 +124,12 @@ export interface PlayerSnapshot {
   queueLen: number;
 }
 
+export interface QueueSnapshot {
+  tracks: Track[];
+  queueIndex: number;
+  queueLen: number;
+}
+
 export interface DownloadTask {
   id: string;
   track: Track;
@@ -267,7 +273,8 @@ export type ServerEvent =
   | { type: 'sources'; payload: SourceSyncSnapshot }
   | { type: 'resolvers_updated' }
   | { type: 'plugins_updated' }
-  | { type: 'accounts_updated' };
+  | { type: 'accounts_updated' }
+  | { type: 'queue_updated' };
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -357,6 +364,35 @@ export const api = {
     jsonFetch<PlayerSnapshot>('/api/player/decode-error', {
       method: 'POST',
       body: JSON.stringify({ detail }),
+    }),
+  getQueue: () => jsonFetch<QueueSnapshot>('/api/player/queue'),
+  enqueueNext: (tracks: Track[]) =>
+    jsonFetch<QueueSnapshot>('/api/player/queue/next', {
+      method: 'POST',
+      body: JSON.stringify({ tracks }),
+    }),
+  appendQueue: (tracks: Track[]) =>
+    jsonFetch<QueueSnapshot>('/api/player/queue/append', {
+      method: 'POST',
+      body: JSON.stringify({ tracks }),
+    }),
+  reorderQueue: (fromIndex: number, toIndex: number) =>
+    jsonFetch<QueueSnapshot>('/api/player/queue/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ fromIndex, toIndex }),
+    }),
+  removeQueueItem: (index: number) =>
+    jsonFetch<QueueSnapshot>(`/api/player/queue/${index}`, {
+      method: 'DELETE',
+    }),
+  clearQueue: () =>
+    jsonFetch<QueueSnapshot>('/api/player/queue', {
+      method: 'DELETE',
+    }),
+  jumpQueue: (index: number) =>
+    jsonFetch<PlayerSnapshot>('/api/player/queue/jump', {
+      method: 'POST',
+      body: JSON.stringify({ index }),
     }),
   listSources: () =>
     jsonFetch<{ snapshot: SourceSyncSnapshot; sources: SourceScriptSummary[] }>('/api/sources'),

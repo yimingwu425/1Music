@@ -131,6 +131,25 @@ struct DecodeErrorReport {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct QueueTracksRequest {
+    tracks: Vec<Track>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueReorderRequest {
+    from_index: usize,
+    to_index: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueJumpRequest {
+    index: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EnqueueDownloadRequest {
     tracks: Vec<Track>,
     #[serde(default)]
@@ -202,6 +221,18 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         .route("/api/player/command", post(player_command))
         .route("/api/player/progress", post(report_progress))
         .route("/api/player/decode-error", post(report_decode_error))
+        .route(
+            "/api/player/queue",
+            get(get_player_queue).delete(clear_player_queue),
+        )
+        .route("/api/player/queue/next", post(enqueue_queue_next))
+        .route("/api/player/queue/append", post(append_player_queue))
+        .route("/api/player/queue/reorder", put(reorder_player_queue))
+        .route("/api/player/queue/jump", post(jump_player_queue))
+        .route(
+            "/api/player/queue/{index}",
+            delete(remove_player_queue_item),
+        )
         .route("/api/sources", get(get_sources))
         .route("/api/sources/sync", post(sync_sources))
         .route("/api/sources/probe", post(probe_sources))
@@ -517,6 +548,64 @@ async fn report_decode_error(
 ) -> Json<Value> {
     let snap = st.player.report_decode_error(req.detail);
     Json(json!(snap))
+}
+
+async fn get_player_queue(State(st): State<AppState>) -> Json<Value> {
+    Json(json!(st.player.queue_snapshot()))
+}
+
+async fn enqueue_queue_next(
+    State(st): State<AppState>,
+    Json(req): Json<QueueTracksRequest>,
+) -> impl IntoResponse {
+    match st.player.enqueue_next(req.tracks) {
+        Ok(q) => (StatusCode::OK, Json(json!(q))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn append_player_queue(
+    State(st): State<AppState>,
+    Json(req): Json<QueueTracksRequest>,
+) -> impl IntoResponse {
+    match st.player.append_queue(req.tracks) {
+        Ok(q) => (StatusCode::OK, Json(json!(q))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn reorder_player_queue(
+    State(st): State<AppState>,
+    Json(req): Json<QueueReorderRequest>,
+) -> impl IntoResponse {
+    match st.player.reorder_queue(req.from_index, req.to_index) {
+        Ok(q) => (StatusCode::OK, Json(json!(q))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn remove_player_queue_item(
+    State(st): State<AppState>,
+    Path(index): Path<usize>,
+) -> impl IntoResponse {
+    match st.player.remove_queue_item(index) {
+        Ok(q) => (StatusCode::OK, Json(json!(q))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn clear_player_queue(State(st): State<AppState>) -> Json<Value> {
+    Json(json!(st.player.clear_queue()))
+}
+
+async fn jump_player_queue(
+    State(st): State<AppState>,
+    Json(req): Json<QueueJumpRequest>,
+) -> impl IntoResponse {
+    match st.player.jump_to_queue_index(req.index).await {
+        Ok(snap) => (StatusCode::OK, Json(json!(snap))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
 }
 
 async fn get_sources(State(st): State<AppState>) -> Json<Value> {
@@ -1110,5 +1199,138 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn api_player_queue_endpoints_and_bounds_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            Arc::new(Storage::open(&dir.path().join("1music.db"), dir.path().join("dl")).unwrap());
+        let client = Client::new();
+        let (tx, _rx) = broadcast::channel(64);
+        let sources = SourceManager::new(client.clone(), storage.clone(), tx.clone());
+        let resolvers = ResolverManager::new(storage.clone(), tx.clone());
+        let plugins = PluginManager::new(storage.clone(), tx.clone());
+        let local_library = LocalLibrary::new(storage.clone());
+        let streaming = StreamingManager::new(client.clone(), storage.clone(), tx.clone());
+        let proxy = StreamProxy::new(client.clone());
+        let player = PlayerManager::new(
+            client.clone(),
+            storage.clone(),
+            sources.clone(),
+            resolvers.clone(),
+            plugins.clone(),
+            local_library.clone(),
+            streaming.clone(),
+            proxy.clone(),
+            tx.clone(),
+        );
+        let downloads =
+            DownloadManager::new(client.clone(), storage.clone(), sources.clone(), tx.clone());
+
+        let state = AppState {
+            client: client.clone(),
+            storage,
+            sources,
+            resolvers,
+            plugins,
+            local_library,
+            streaming,
+            player,
+            downloads,
+            proxy,
+            events: tx,
+            openapi_addr: None,
+            openapi_token: None,
+        };
+
+        let router = build_router(state, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let t1 = json!({
+            "id": "local_1",
+            "source": "local",
+            "songmid": "1",
+            "name": "Track 1",
+            "singer": "Artist 1",
+            "albumName": "Album",
+            "albumId": "a1",
+            "interval": "03:00",
+            "durationSecs": 180.0,
+            "qualities": []
+        });
+        let t2 = json!({
+            "id": "local_2",
+            "source": "local",
+            "songmid": "2",
+            "name": "Track 2",
+            "singer": "Artist 2",
+            "albumName": "Album",
+            "albumId": "a1",
+            "interval": "03:00",
+            "durationSecs": 180.0,
+            "qualities": []
+        });
+
+        // Append tracks
+        let append_resp = client
+            .post(format!("http://{addr}/api/player/queue/append"))
+            .json(&json!({ "tracks": [t1, t2] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(append_resp.status(), StatusCode::OK);
+        let q: Value = append_resp.json().await.unwrap();
+        assert_eq!(q["queueLen"], 2);
+
+        // GET queue
+        let get_resp = client
+            .get(format!("http://{addr}/api/player/queue"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let q: Value = get_resp.json().await.unwrap();
+        assert_eq!(q["tracks"].as_array().unwrap().len(), 2);
+
+        // Out-of-bounds reorder -> 400
+        let oob_reorder = client
+            .put(format!("http://{addr}/api/player/queue/reorder"))
+            .json(&json!({ "fromIndex": 0, "toIndex": 99 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oob_reorder.status(), StatusCode::BAD_REQUEST);
+
+        // Out-of-bounds delete -> 400
+        let oob_del = client
+            .delete(format!("http://{addr}/api/player/queue/99"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oob_del.status(), StatusCode::BAD_REQUEST);
+
+        // Out-of-bounds jump -> 400
+        let oob_jump = client
+            .post(format!("http://{addr}/api/player/queue/jump"))
+            .json(&json!({ "index": 99 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oob_jump.status(), StatusCode::BAD_REQUEST);
+
+        // Clear queue -> 200
+        let clear_resp = client
+            .delete(format!("http://{addr}/api/player/queue"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let q: Value = clear_resp.json().await.unwrap();
+        assert_eq!(q["queueLen"], 0);
     }
 }
