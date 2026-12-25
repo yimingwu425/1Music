@@ -243,11 +243,67 @@ export interface DiscoverFeed {
   pluginCollections: CollectionSummary[];
 }
 
+export interface UserPlaylistSummary {
+  id: string;
+  name: string;
+  description: string;
+  coverUrl?: string | null;
+  trackCount: number;
+  totalDurationSecs: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UserPlaylistDetail {
+  summary: UserPlaylistSummary;
+  tracks: Track[];
+}
+
+export interface PlayHistoryEntry {
+  track: Track;
+  playCount: number;
+  lastPlayedAt: number;
+}
+
+export interface LocalAudioInspection {
+  id: string;
+  fileName: string;
+  format: string;
+  fileSizeBytes: number;
+  durationSecs: number;
+  sampleRateHz?: number | null;
+  bitDepth?: number | null;
+  channels?: number | null;
+  overallBitrateKbps?: number | null;
+  audioBitrateKbps?: number | null;
+  hasCover: boolean;
+  coverMime?: string | null;
+  hasEmbeddedLyrics: boolean;
+  lyricLines: number;
+  title: string;
+  artist: string;
+  album: string;
+}
+
+export interface QueueSnapshot {
+  tracks: Track[];
+  queue: Track[];
+  queueIndex: number;
+  queueLen: number;
+  playMode?: PlayMode;
+}
+
+export type PlayerQueueSnapshot = QueueSnapshot;
+
 export interface BootstrapResponse {
   settings: AppSettings;
   saved: Track[];
+  playlists?: UserPlaylistSummary[];
+  history?: PlayHistoryEntry[];
+  searchHistory?: string[];
   downloads: DownloadTask[];
   player: PlayerSnapshot;
+  queue?: QueueSnapshot;
   sources: SourceSyncSnapshot;
   sourceList?: SourceScriptSummary[];
   resolvers?: ResolverConfig[];
@@ -267,7 +323,19 @@ export type ServerEvent =
   | { type: 'sources'; payload: SourceSyncSnapshot }
   | { type: 'resolvers_updated' }
   | { type: 'plugins_updated' }
-  | { type: 'accounts_updated' };
+  | { type: 'accounts_updated' }
+  | { type: 'queue_updated' }
+  | { type: 'playlists_updated' }
+  | { type: 'history_updated' };
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -288,7 +356,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // keep raw text fallback
     }
-    throw new Error(message || `HTTP ${resp.status}`);
+    throw new ApiError(message || `HTTP ${resp.status}`, resp.status);
   }
   if (resp.status === 204) {
     return undefined as T;
@@ -303,6 +371,36 @@ export const api = {
     if (mode) params.set('mode', mode);
     return jsonFetch<{ tracks: Track[] }>(`/api/search?${params.toString()}`);
   },
+  listSearchHistory: () => jsonFetch<{ queries: string[] }>('/api/search/history'),
+  recordSearchHistory: (query: string) =>
+    jsonFetch<{ queries: string[] }>('/api/search/history', {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    }),
+  removeSearchHistory: (query: string) =>
+    jsonFetch<{ queries: string[] }>(`/api/search/history?q=${encodeURIComponent(query)}`, {
+      method: 'DELETE',
+    }),
+  clearSearchHistory: () =>
+    jsonFetch<{ queries: string[] }>('/api/search/history', { method: 'DELETE' }),
+  listHistory: (limit = 50) =>
+    jsonFetch<{ entries: PlayHistoryEntry[] }>(`/api/history?limit=${limit}`),
+  clearHistory: () =>
+    jsonFetch<{ ok: boolean; entries: PlayHistoryEntry[] }>('/api/history', {
+      method: 'DELETE',
+    }),
+  getLyricOffset: (trackId: string) =>
+    jsonFetch<{ trackId: string; offsetMs: number }>(
+      `/api/lyrics/offset/${encodeURIComponent(trackId)}`,
+    ),
+  setLyricOffset: (trackId: string, offsetMs: number) =>
+    jsonFetch<{ trackId: string; offsetMs: number }>(
+      `/api/lyrics/offset/${encodeURIComponent(trackId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ offsetMs }),
+      },
+    ),
   listSaved: () => jsonFetch<{ tracks: Track[] }>('/api/saved'),
   addSaved: (track: Track) =>
     jsonFetch<{ ok: boolean; count: number }>('/api/saved', {
@@ -313,6 +411,63 @@ export const api = {
     jsonFetch<{ ok: boolean; count: number }>(`/api/saved/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  listPlaylists: () => jsonFetch<{ playlists: UserPlaylistSummary[] }>('/api/playlists'),
+  createPlaylist: (name: string, description = '', tracks: Track[] = []) =>
+    jsonFetch<{ playlist: UserPlaylistDetail; playlists: UserPlaylistSummary[] }>(
+      '/api/playlists',
+      {
+        method: 'POST',
+        body: JSON.stringify({ name, description, tracks }),
+      },
+    ),
+  getPlaylist: (id: string) =>
+    jsonFetch<UserPlaylistDetail>(`/api/playlists/${encodeURIComponent(id)}`),
+  updatePlaylist: (id: string, patch: { name?: string; description?: string }) =>
+    jsonFetch<{ playlist: UserPlaylistDetail; playlists: UserPlaylistSummary[] }>(
+      `/api/playlists/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      },
+    ),
+  deletePlaylist: (id: string) =>
+    jsonFetch<{ ok: boolean; playlists: UserPlaylistSummary[] }>(
+      `/api/playlists/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  addPlaylistTracks: (id: string, tracks: Track[]) =>
+    jsonFetch<{ playlist: UserPlaylistDetail; playlists: UserPlaylistSummary[] }>(
+      `/api/playlists/${encodeURIComponent(id)}/tracks`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ tracks }),
+      },
+    ),
+  reorderPlaylistTracks: (id: string, fromIndex: number, toIndex: number) =>
+    jsonFetch<{ playlist: UserPlaylistDetail; playlists: UserPlaylistSummary[] }>(
+      `/api/playlists/${encodeURIComponent(id)}/tracks/reorder`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ fromIndex, toIndex }),
+      },
+    ),
+  removePlaylistTrack: (id: string, index: number) =>
+    jsonFetch<{ playlist: UserPlaylistDetail; playlists: UserPlaylistSummary[] }>(
+      `/api/playlists/${encodeURIComponent(id)}/tracks/${index}`,
+      { method: 'DELETE' },
+    ),
+  exportPlaylist: (id: string, format: 'm3u8' | 'json') =>
+    jsonFetch<{ filename: string; mimeType: string; content: string }>(
+      `/api/playlists/${encodeURIComponent(id)}/export?format=${format}`,
+    ),
+  importPlaylist: (filename: string, content: string) =>
+    jsonFetch<{ playlist: UserPlaylistDetail; playlists: UserPlaylistSummary[] }>(
+      '/api/playlists/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({ filename, content }),
+      },
+    ),
   enqueueDownloads: (tracks: Track[], quality?: Quality) =>
     jsonFetch<{ tasks: DownloadTask[] }>('/api/downloads', {
       method: 'POST',
@@ -348,15 +503,45 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action, ...extra }),
     }),
+  getQueue: () => jsonFetch<QueueSnapshot>('/api/player/queue'),
+  getPlayerQueue: () => jsonFetch<QueueSnapshot>('/api/player/queue'),
+  enqueueNext: (tracks: Track[]) =>
+    jsonFetch<QueueSnapshot>('/api/player/queue/next', {
+      method: 'POST',
+      body: JSON.stringify({ tracks }),
+    }),
+  appendQueue: (tracks: Track[]) =>
+    jsonFetch<QueueSnapshot>('/api/player/queue/append', {
+      method: 'POST',
+      body: JSON.stringify({ tracks }),
+    }),
+  reorderQueue: (fromIndex: number, toIndex: number) =>
+    jsonFetch<QueueSnapshot>('/api/player/queue/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ fromIndex, toIndex }),
+    }),
+  removeQueueItem: (index: number) =>
+    jsonFetch<QueueSnapshot>(`/api/player/queue/${index}`, {
+      method: 'DELETE',
+    }),
+  clearQueue: () =>
+    jsonFetch<QueueSnapshot>('/api/player/queue', {
+      method: 'DELETE',
+    }),
+  jumpQueue: (index: number) =>
+    jsonFetch<PlayerSnapshot>('/api/player/queue/jump', {
+      method: 'POST',
+      body: JSON.stringify({ index }),
+    }),
   reportProgress: (progress: number, duration?: number) =>
     jsonFetch<void>('/api/player/progress', {
       method: 'POST',
       body: JSON.stringify({ progress, duration }),
     }),
-  reportDecodeError: (detail: string) =>
+  reportDecodeError: (detail: string, streamUrl?: string | null) =>
     jsonFetch<PlayerSnapshot>('/api/player/decode-error', {
       method: 'POST',
-      body: JSON.stringify({ detail }),
+      body: JSON.stringify(streamUrl ? { detail, streamUrl } : { detail }),
     }),
   listSources: () =>
     jsonFetch<{ snapshot: SourceSyncSnapshot; sources: SourceScriptSummary[] }>('/api/sources'),
@@ -438,6 +623,8 @@ export const api = {
     jsonFetch<{ lines: string[] }>(`/api/plugins/${encodeURIComponent(id)}/diagnostics`),
   listLocalTracks: () => jsonFetch<{ tracks: Track[] }>('/api/local/tracks'),
   scanLocalTracks: () => jsonFetch<{ tracks: Track[] }>('/api/local/scan', { method: 'POST' }),
+  inspectLocalTrack: (id: string) =>
+    jsonFetch<LocalAudioInspection>(`/api/local/inspect/${encodeURIComponent(id)}`),
   listStreamingAccounts: () =>
     jsonFetch<{ accounts: StreamingAccountStatus[] }>('/api/streaming/accounts'),
   startStreamingQr: (platform: StreamingPlatform, channel?: string) =>
@@ -458,6 +645,14 @@ export const api = {
     jsonFetch<GoogleLoginPollResult>(
       `/api/streaming/oauth/poll/${encodeURIComponent(sessionId)}`,
     ),
+  cancelStreamingOAuth: () =>
+    jsonFetch<{ ok?: boolean }>('/api/streaming/oauth/cancel', {
+      method: 'POST',
+    }),
+  pickDesktopFolder: () =>
+    jsonFetch<{ path: string | null }>('/api/desktop/pick-folder', {
+      method: 'POST',
+    }),
   logoutStreamingAccount: (platform: StreamingPlatform) =>
     jsonFetch<{ ok: boolean; accounts: StreamingAccountStatus[] }>(
       `/api/streaming/accounts/${encodeURIComponent(platform)}`,

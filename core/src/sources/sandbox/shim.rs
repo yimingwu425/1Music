@@ -92,6 +92,7 @@ pub(super) const LX_SHIM_JS: &str = r#"
 
   if (typeof globalThis.global === 'undefined') globalThis.global = globalThis;
   if (typeof globalThis.self === 'undefined') globalThis.self = globalThis;
+  if (typeof globalThis.window === 'undefined') globalThis.window = globalThis;
 
   globalThis.atob = function (s) {
     return __lx_b64_decode_latin1(String(s || ''));
@@ -382,59 +383,9 @@ pub(super) const LX_SHIM_JS: &str = r#"
     }
   };
 
-  // MeloX-style sandbox lockdown: block dynamic code execution, hide native bridges, freeze lx/console.
+  // Freeze lx/console and delete native host bridges while keeping QuickJS eval/Function
+  // available inside this isolated VM for obfuscated community LX scripts.
   try {
-    const blockedEval = function () {
-      throw new Error('eval is not available in 1Music LX sandbox');
-    };
-    Object.defineProperty(globalThis, 'eval', {
-      value: blockedEval,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-    const blockedFunctionCtor = new Proxy(Function.prototype.constructor, {
-      apply() {
-        throw new Error('Dynamic code execution is not allowed');
-      },
-      construct() {
-        throw new Error('Dynamic code execution is not allowed');
-      },
-    });
-    const fnProtos = [
-      Function.prototype,
-      Object.getPrototypeOf(async function () {}),
-      Object.getPrototypeOf(function* () {}),
-      Object.getPrototypeOf(async function* () {}),
-    ];
-    for (const proto of fnProtos) {
-      if (proto) {
-        Object.defineProperty(proto, 'constructor', {
-          value: blockedFunctionCtor,
-          writable: false,
-          configurable: false,
-          enumerable: false,
-        });
-      }
-    }
-    Object.defineProperty(globalThis, 'Function', {
-      value: blockedFunctionCtor,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
-    const origToString = Function.prototype.toString;
-    Function.prototype.toString = function () {
-      try {
-        const desc = Object.getOwnPropertyDescriptor(this, 'name');
-        const fnName = this && this.name ? this.name : '';
-        return desc && desc.configurable
-          ? origToString.apply(this)
-          : 'function ' + fnName + '() { [native code] }';
-      } catch (_) {
-        return 'function () { [native code] }';
-      }
-    };
     Object.freeze(lx.utils.crypto);
     Object.freeze(lx.utils.buffer);
     Object.freeze(lx.utils.zlib);

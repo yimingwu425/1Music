@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Disc3,
+  FolderPlus,
   Heart,
+  ListEnd,
+  ListPlus,
   Loader2,
   LogIn,
   LogOut,
@@ -36,6 +39,9 @@ interface StreamingLibraryViewProps {
   onLogout: (platform: StreamingPlatform) => Promise<void>;
   onOpenCollection: (collection: CollectionSummary, sharedKey: string) => void;
   onPlay: (track: Track, queue: Track[]) => void;
+  onPlayNext?: (track: Track) => void;
+  onAddToQueue?: (track: Track) => void;
+  onAddToPlaylist?: (tracks: Track[]) => void;
   onToggleSave: (track: Track) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
@@ -49,11 +55,16 @@ export function StreamingLibraryView({
   onLogout,
   onOpenCollection,
   onPlay,
+  onPlayNext,
+  onAddToQueue,
+  onAddToPlaylist,
   onToggleSave,
   t,
 }: StreamingLibraryViewProps) {
   const [reloadSeq, setReloadSeq] = useState(0);
   const [loggingOut, setLoggingOut] = useState<StreamingPlatform | null>(null);
+  const [playlistPlatform, setPlaylistPlatform] = useState<string>('all');
+  const [dailyExpanded, setDailyExpanded] = useState(false);
   const [loaded, setLoaded] = useState<{
     key: string;
     overview: StreamingLibraryOverview | null;
@@ -92,8 +103,35 @@ export function StreamingLibraryView({
   const loading = anyLoggedIn && !isCurrent;
   const failed = anyLoggedIn && isCurrent && loaded.failed;
   const overview = anyLoggedIn && isCurrent ? loaded.overview : null;
-  const playlists = overview?.playlists ?? [];
-  const dailySongs = overview?.dailySongs ?? [];
+  const playlists = useMemo(() => overview?.playlists ?? [], [overview]);
+  const dailySongs = useMemo(() => overview?.dailySongs ?? [], [overview]);
+
+  const playlistPlatforms = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const pl of playlists) {
+      if (pl.source && !seen.has(pl.source)) {
+        seen.add(pl.source);
+        list.push(pl.source);
+      }
+    }
+    return list;
+  }, [playlists]);
+
+  const activePlaylistPlatform =
+    playlistPlatform !== 'all' && playlistPlatforms.includes(playlistPlatform)
+      ? playlistPlatform
+      : 'all';
+
+  const visiblePlaylists = useMemo(
+    () =>
+      activePlaylistPlatform === 'all'
+        ? playlists
+        : playlists.filter((pl) => pl.source === activePlaylistPlatform),
+    [activePlaylistPlatform, playlists],
+  );
+
+  const visibleDailySongs = dailyExpanded ? dailySongs : dailySongs.slice(0, 15);
 
   const handleLogout = async (platform: StreamingPlatform) => {
     if (loggingOut) return;
@@ -159,7 +197,14 @@ export function StreamingLibraryView({
                     )}
                   </div>
                   <div className="streaming-account-meta">
-                    <div className="streaming-account-platform">{label}</div>
+                    <div className="streaming-account-platform">
+                      <span>{label}</span>
+                      {acc.platform === 'ytm' && (
+                        <span className="ext-badge experimental-badge">
+                          {t('streaming.experimental')}
+                        </span>
+                      )}
+                    </div>
                     <div className="streaming-account-user">
                       {acc.loggedIn
                         ? acc.nickname || acc.userId
@@ -206,32 +251,17 @@ export function StreamingLibraryView({
       </div>
 
       {!anyLoggedIn ? (
-        <LiquidGlassSurface
-          enabled={liquidGlassEnabled}
-          variant="card"
-          interactive={false}
-          className="empty-stage"
-        >
+        <div className="empty-stage">
           <Disc3 size={34} strokeWidth={1.4} />
           <p>{t('streaming.emptyLibrary')}</p>
-        </LiquidGlassSurface>
+        </div>
       ) : loading ? (
-        <LiquidGlassSurface
-          enabled={liquidGlassEnabled}
-          variant="card"
-          interactive={false}
-          className="empty-stage"
-        >
+        <div className="empty-stage">
           <Loader2 size={28} strokeWidth={1.8} className="spin-icon" />
           <p>{t('discover.loading')}</p>
-        </LiquidGlassSurface>
+        </div>
       ) : failed || (playlists.length === 0 && dailySongs.length === 0) ? (
-        <LiquidGlassSurface
-          enabled={liquidGlassEnabled}
-          variant="card"
-          interactive={false}
-          className="empty-stage"
-        >
+        <div className="empty-stage">
           <Disc3 size={34} strokeWidth={1.4} />
           <p>{failed ? t('discover.empty') : t('streaming.emptyLibraryLoaded')}</p>
           <button
@@ -241,7 +271,7 @@ export function StreamingLibraryView({
           >
             {t('player.retry')}
           </button>
-        </LiquidGlassSurface>
+        </div>
       ) : (
         <div className="discover-sections">
           {dailySongs.length > 0 && (
@@ -251,7 +281,7 @@ export function StreamingLibraryView({
                 <h2>{t('streaming.dailyRecommend')}</h2>
               </div>
               <div className="track-list" role="list">
-                {dailySongs.slice(0, 15).map((track) => {
+                {visibleDailySongs.map((track) => {
                   const isPlaying = currentTrackId === track.id;
                   const isSaved = savedIds.has(track.id);
                   const best = bestQuality(track);
@@ -305,6 +335,39 @@ export function StreamingLibraryView({
                         >
                           <Play size={15} strokeWidth={1.9} />
                         </button>
+                        {onPlayNext && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => onPlayNext(track)}
+                            title={t('track.playNext')}
+                            aria-label={t('track.playNext')}
+                          >
+                            <ListPlus size={15} strokeWidth={1.8} />
+                          </button>
+                        )}
+                        {onAddToQueue && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => onAddToQueue(track)}
+                            title={t('track.addToQueue')}
+                            aria-label={t('track.addToQueue')}
+                          >
+                            <ListEnd size={15} strokeWidth={1.8} />
+                          </button>
+                        )}
+                        {onAddToPlaylist && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => onAddToPlaylist([track])}
+                            title={t('track.addToPlaylist')}
+                            aria-label={t('track.addToPlaylist')}
+                          >
+                            <FolderPlus size={15} strokeWidth={1.75} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className={`icon-btn${isSaved ? ' active' : ''}`}
@@ -323,17 +386,63 @@ export function StreamingLibraryView({
                   );
                 })}
               </div>
+              {dailySongs.length > 15 && (
+                <div className="streaming-expand-row">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setDailyExpanded((v) => !v)}
+                    data-testid="daily-songs-expand-btn"
+                  >
+                    {dailyExpanded
+                      ? t('streaming.showLessSongs')
+                      : t('streaming.showMoreSongs', { n: dailySongs.length })}
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
           {playlists.length > 0 && (
             <div className="discover-block">
-              <div className="discover-section-head">
-                <Disc3 size={16} strokeWidth={1.9} />
-                <h2>{t('streaming.myPlaylists')}</h2>
+              <div className="discover-section-head discover-section-head-split">
+                <div className="discover-section-head">
+                  <Disc3 size={16} strokeWidth={1.9} />
+                  <h2>{t('streaming.myPlaylists')}</h2>
+                </div>
+                {playlistPlatforms.length > 1 && (
+                  <div
+                    className="pill-group"
+                    role="tablist"
+                    aria-label={t('streaming.platformFilterLabel')}
+                    data-testid="library-playlist-platform-filters"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activePlaylistPlatform === 'all'}
+                      className={`filter-pill${activePlaylistPlatform === 'all' ? ' active' : ''}`}
+                      onClick={() => setPlaylistPlatform('all')}
+                    >
+                      {t('search.allPlatforms')}
+                    </button>
+                    {playlistPlatforms.map((plat) => (
+                      <button
+                        key={plat}
+                        type="button"
+                        role="tab"
+                        aria-selected={activePlaylistPlatform === plat}
+                        className={`filter-pill${activePlaylistPlatform === plat ? ' active' : ''}`}
+                        onClick={() => setPlaylistPlatform(plat)}
+                      >
+                        {t(`search.platform.${plat}` as TranslationKey)}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className="collection-grid">
-                {playlists.map((item) => {
+                {visiblePlaylists.map((item) => {
                   const sharedKey = `library-${item.source}-${item.id}`;
                   const hidden = hiddenKeys.has(sharedKey);
                   const safeCover = safeRemoteImageUrl(item.coverUrl);

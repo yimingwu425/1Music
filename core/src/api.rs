@@ -127,6 +127,8 @@ struct ProgressReport {
 #[derive(Debug, Deserialize)]
 struct DecodeErrorReport {
     detail: String,
+    #[serde(default, rename = "streamUrl")]
+    stream_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,9 +178,87 @@ struct PluginCredentialRequest {
     token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueTracksRequest {
+    tracks: Vec<Track>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueReorderRequest {
+    from_index: usize,
+    to_index: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueJumpRequest {
+    index: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatePlaylistRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    tracks: Vec<Track>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdatePlaylistRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportFormatQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportPlaylistRequest {
+    #[serde(default)]
+    filename: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchHistoryDeleteQuery {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordSearchQueryRequest {
+    query: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LyricOffsetRequest {
+    offset_ms: i64,
+}
+
 pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
     let proxy_router = Router::new()
-        .route("/api/stream/{token}", get(stream_handler))
+        .route(
+            "/api/stream/{token}",
+            get(stream_handler).head(stream_handler),
+        )
         .with_state(state.proxy.clone());
 
     let api = Router::new()
@@ -186,8 +266,43 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         .route("/api/bootstrap", get(bootstrap))
         .route("/api/events", get(events_sse))
         .route("/api/search", get(search))
+        .route(
+            "/api/search/history",
+            get(list_search_history)
+                .post(record_search_history)
+                .delete(delete_search_history),
+        )
+        .route(
+            "/api/history",
+            get(list_play_history).delete(clear_play_history),
+        )
+        .route(
+            "/api/lyrics/offset/{id}",
+            get(get_lyric_offset).put(set_lyric_offset),
+        )
         .route("/api/saved", get(list_saved).post(add_saved))
         .route("/api/saved/{id}", delete(remove_saved))
+        .route("/api/playlists", get(list_playlists).post(create_playlist))
+        .route(
+            "/api/playlists/import",
+            post(import_playlist).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/playlists/{id}",
+            get(get_playlist)
+                .put(update_playlist)
+                .delete(delete_playlist),
+        )
+        .route("/api/playlists/{id}/tracks", post(add_playlist_tracks))
+        .route(
+            "/api/playlists/{id}/tracks/reorder",
+            put(reorder_playlist_tracks),
+        )
+        .route(
+            "/api/playlists/{id}/tracks/{index}",
+            delete(remove_playlist_track),
+        )
+        .route("/api/playlists/{id}/export", get(export_playlist))
         .route(
             "/api/downloads",
             get(list_downloads)
@@ -198,6 +313,18 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         .route("/api/downloads/{id}/resume", post(resume_download))
         .route("/api/downloads/{id}/reveal", post(reveal_download))
         .route("/api/player", get(get_player))
+        .route(
+            "/api/player/queue",
+            get(get_player_queue).delete(clear_player_queue),
+        )
+        .route("/api/player/queue/next", post(enqueue_player_next))
+        .route("/api/player/queue/append", post(append_player_queue))
+        .route("/api/player/queue/reorder", put(reorder_player_queue))
+        .route(
+            "/api/player/queue/{index}",
+            delete(remove_player_queue_item),
+        )
+        .route("/api/player/queue/jump", post(jump_player_queue))
         .route("/api/player/play", post(play_track))
         .route("/api/player/command", post(player_command))
         .route("/api/player/progress", post(report_progress))
@@ -226,6 +353,7 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         .route("/api/local/tracks", get(list_local_tracks))
         .route("/api/local/scan", post(scan_local_tracks))
         .route("/api/local/cover/{id}", get(get_local_cover))
+        .route("/api/local/inspect/{id}", get(inspect_local_track))
         .route("/api/streaming/accounts", get(list_streaming_accounts))
         .route("/api/streaming/accounts/qr/start", post(start_streaming_qr))
         .route(
@@ -241,6 +369,8 @@ pub fn build_router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             "/api/streaming/oauth/complete",
             post(complete_streaming_oauth),
         )
+        .route("/api/streaming/oauth/cancel", post(cancel_streaming_oauth))
+        .route("/api/desktop/pick-folder", post(pick_desktop_folder))
         .route(
             "/api/streaming/accounts/{platform}",
             delete(logout_streaming_account),
@@ -285,8 +415,12 @@ async fn bootstrap(State(st): State<AppState>) -> Json<Value> {
     Json(json!({
         "settings": st.storage.get_settings(),
         "saved": st.storage.list_saved(),
+        "playlists": st.storage.list_playlists(),
+        "history": st.storage.list_play_history(50),
+        "searchHistory": st.storage.list_search_history(),
         "downloads": st.downloads.list(),
         "player": st.player.snapshot(),
+        "queue": st.player.queue_snapshot(),
         "sources": st.sources.snapshot(),
         "sourceList": st.sources.list_summaries(),
         "resolvers": st.resolvers.list_configs(),
@@ -320,6 +454,9 @@ async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Jso
     let query = q.q.trim();
     if query.is_empty() {
         return Json(json!({ "tracks": [], "query": "" }));
+    }
+    if q.page == 1 {
+        let _ = st.storage.record_search_query(query);
     }
     let platform_raw = q.platform.as_deref().unwrap_or("all").trim();
     let effective_mode = match q.mode.as_deref().map(str::trim) {
@@ -468,6 +605,64 @@ async fn get_player(State(st): State<AppState>) -> Json<Value> {
     Json(json!(st.player.snapshot()))
 }
 
+async fn get_player_queue(State(st): State<AppState>) -> Json<Value> {
+    Json(json!(st.player.queue_snapshot()))
+}
+
+async fn clear_player_queue(State(st): State<AppState>) -> Json<Value> {
+    Json(json!(st.player.clear_queue()))
+}
+
+async fn enqueue_player_next(
+    State(st): State<AppState>,
+    Json(req): Json<QueueTracksRequest>,
+) -> impl IntoResponse {
+    match st.player.enqueue_next(req.tracks) {
+        Ok(snap) => (StatusCode::OK, Json(json!(snap))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn append_player_queue(
+    State(st): State<AppState>,
+    Json(req): Json<QueueTracksRequest>,
+) -> impl IntoResponse {
+    match st.player.append_queue(req.tracks) {
+        Ok(snap) => (StatusCode::OK, Json(json!(snap))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn reorder_player_queue(
+    State(st): State<AppState>,
+    Json(req): Json<QueueReorderRequest>,
+) -> impl IntoResponse {
+    match st.player.reorder_queue(req.from_index, req.to_index) {
+        Ok(snap) => (StatusCode::OK, Json(json!(snap))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn remove_player_queue_item(
+    State(st): State<AppState>,
+    Path(index): Path<usize>,
+) -> impl IntoResponse {
+    match st.player.remove_queue_item(index) {
+        Ok(snap) => (StatusCode::OK, Json(json!(snap))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn jump_player_queue(
+    State(st): State<AppState>,
+    Json(req): Json<QueueJumpRequest>,
+) -> impl IntoResponse {
+    match st.player.jump_to_queue_index(req.index).await {
+        Ok(snap) => (StatusCode::OK, Json(json!(snap))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
 async fn play_track(State(st): State<AppState>, Json(req): Json<PlayRequest>) -> Json<Value> {
     let snap = st
         .player
@@ -481,7 +676,7 @@ async fn player_command(
     Json(req): Json<PlayerCommandRequest>,
 ) -> Json<Value> {
     let snap = match req.action.as_str() {
-        "play" => st.player.set_paused(false),
+        "play" => st.player.resume_or_play().await,
         "pause" => st.player.set_paused(true),
         "next" => st.player.skip_next().await,
         "prev" => st.player.skip_prev().await,
@@ -515,7 +710,9 @@ async fn report_decode_error(
     State(st): State<AppState>,
     Json(req): Json<DecodeErrorReport>,
 ) -> Json<Value> {
-    let snap = st.player.report_decode_error(req.detail);
+    let snap = st
+        .player
+        .report_decode_error(req.detail, req.stream_url.as_deref());
     Json(json!(snap))
 }
 
@@ -885,6 +1082,28 @@ async fn complete_streaming_oauth(
     }
 }
 
+async fn cancel_streaming_oauth(State(st): State<AppState>) -> impl IntoResponse {
+    match st.streaming.cancel_google_login().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn pick_desktop_folder(State(st): State<AppState>) -> impl IntoResponse {
+    match st.streaming.pick_desktop_folder().await {
+        Ok(path) => (StatusCode::OK, Json(json!({ "path": path }))).into_response(),
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            let status = if lower.contains("unavailable") || lower.contains("unsupported") {
+                StatusCode::NOT_IMPLEMENTED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": err }))).into_response()
+        }
+    }
+}
+
 async fn logout_streaming_account(
     State(st): State<AppState>,
     Path(platform_str): Path<String>,
@@ -976,8 +1195,12 @@ async fn update_settings(
     State(st): State<AppState>,
     Json(patch): Json<AppSettingsPatch>,
 ) -> impl IntoResponse {
+    let prev_download_dir = st.storage.get_settings().download_dir;
     match st.storage.update_settings(patch) {
         Ok(settings) => {
+            if settings.download_dir != prev_download_dir {
+                st.local_library.invalidate();
+            }
             let _ = st.events.send(ServerEvent::Settings(settings.clone()));
             (StatusCode::OK, Json(json!(settings))).into_response()
         }
@@ -989,15 +1212,611 @@ async fn update_settings(
     }
 }
 
+async fn inspect_local_track(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let local = st.local_library.clone();
+    let found = tokio::task::spawn_blocking(move || local.inspect_audio(&id))
+        .await
+        .ok()
+        .flatten();
+    match found {
+        Some(info) => (StatusCode::OK, Json(json!(info))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "local audio track not found" })),
+        )
+            .into_response(),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// User Playlists, M3U8/JSON Export & Import (v0.6.0)
+// -----------------------------------------------------------------------------
+
+async fn list_playlists(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({ "playlists": st.storage.list_playlists() }))
+}
+
+async fn create_playlist(
+    State(st): State<AppState>,
+    Json(req): Json<CreatePlaylistRequest>,
+) -> impl IntoResponse {
+    match st
+        .storage
+        .create_playlist(&req.name, &req.description, &req.tracks)
+    {
+        Ok(detail) => {
+            let _ = st.events.send(ServerEvent::PlaylistsUpdated);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "playlist": detail,
+                    "playlists": st.storage.list_playlists(),
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn get_playlist(State(st): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match st.storage.get_playlist(&id) {
+        Some(detail) => (StatusCode::OK, Json(json!(detail))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "playlist not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_playlist(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdatePlaylistRequest>,
+) -> impl IntoResponse {
+    match st
+        .storage
+        .update_playlist(&id, req.name.as_deref(), req.description.as_deref())
+    {
+        Ok(Some(detail)) => {
+            let _ = st.events.send(ServerEvent::PlaylistsUpdated);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "playlist": detail,
+                    "playlists": st.storage.list_playlists(),
+                })),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "playlist not found" })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn delete_playlist(State(st): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    match st.storage.delete_playlist(&id) {
+        Ok(true) => {
+            let _ = st.events.send(ServerEvent::PlaylistsUpdated);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "playlists": st.storage.list_playlists(),
+                })),
+            )
+                .into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "playlist not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn add_playlist_tracks(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<QueueTracksRequest>,
+) -> impl IntoResponse {
+    match st.storage.add_tracks_to_playlist(&id, &req.tracks) {
+        Ok(Some(detail)) => {
+            let _ = st.events.send(ServerEvent::PlaylistsUpdated);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "playlist": detail,
+                    "playlists": st.storage.list_playlists(),
+                })),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "playlist not found" })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn reorder_playlist_tracks(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<QueueReorderRequest>,
+) -> impl IntoResponse {
+    match st
+        .storage
+        .reorder_playlist_track(&id, req.from_index, req.to_index)
+    {
+        Ok(Some(detail)) => {
+            let _ = st.events.send(ServerEvent::PlaylistsUpdated);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "playlist": detail,
+                    "playlists": st.storage.list_playlists(),
+                })),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "playlist not found" })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn remove_playlist_track(
+    State(st): State<AppState>,
+    Path((id, index)): Path<(String, usize)>,
+) -> impl IntoResponse {
+    match st.storage.remove_playlist_track(&id, index) {
+        Ok(Some(detail)) => {
+            let _ = st.events.send(ServerEvent::PlaylistsUpdated);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "playlist": detail,
+                    "playlists": st.storage.list_playlists(),
+                })),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "playlist not found" })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+fn sanitize_filename_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "1music-playlist".to_string()
+    } else {
+        trimmed.chars().take(60).collect()
+    }
+}
+
+async fn export_playlist(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ExportFormatQuery>,
+) -> impl IntoResponse {
+    let Some(detail) = st.storage.get_playlist(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "playlist not found" })),
+        )
+            .into_response();
+    };
+    let fmt = q
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
+    let stem = sanitize_filename_stem(&detail.summary.name);
+
+    if fmt == "m3u" || fmt == "m3u8" {
+        let mut out = String::from("#EXTM3U\n");
+        out.push_str(&format!(
+            "#PLAYLIST:{}\n",
+            detail.summary.name.replace(['\r', '\n'], " ")
+        ));
+        if !detail.summary.description.is_empty() {
+            out.push_str(&format!(
+                "#1MUSIC-DESC:{}\n",
+                detail.summary.description.replace(['\r', '\n'], " ")
+            ));
+        }
+        for track in &detail.tracks {
+            if let Ok(track_json) = serde_json::to_string(track) {
+                out.push_str(&format!("#1MUSIC-TRACK:{track_json}\n"));
+            }
+            let dur = if track.duration_secs.is_finite() && track.duration_secs > 0.0 {
+                track.duration_secs.round() as i64
+            } else {
+                -1
+            };
+            let title_line =
+                format!("{} - {}", track.singer, track.name).replace(['\r', '\n'], " ");
+            out.push_str(&format!("#EXTINF:{dur},{title_line}\n"));
+            if let Some(local_path) = st
+                .local_library
+                .get_path(&track.id)
+                .or_else(|| st.storage.find_completed_download_path(&track.id))
+            {
+                out.push_str(&format!("{}\n", local_path.to_string_lossy()));
+            } else {
+                out.push_str(&format!(
+                    "1music://{}/{}\n",
+                    track.source.as_str(),
+                    track.songmid
+                ));
+            }
+        }
+        Json(json!({
+            "filename": format!("{stem}.m3u8"),
+            "mimeType": "audio/x-mpegurl; charset=utf-8",
+            "content": out,
+        }))
+        .into_response()
+    } else {
+        let payload = json!({
+            "schema": "1music.playlist.v1",
+            "name": detail.summary.name,
+            "description": detail.summary.description,
+            "exportedAt": crate::models::now_millis(),
+            "tracks": detail.tracks,
+        });
+        let content = serde_json::to_string_pretty(&payload).unwrap_or_default();
+        Json(json!({
+            "filename": format!("{stem}.1music.json"),
+            "mimeType": "application/json; charset=utf-8",
+            "content": content,
+        }))
+        .into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonPlaylistImportPayload {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    summary: Option<crate::models::UserPlaylistSummary>,
+    tracks: Vec<Track>,
+}
+
+fn parse_m3u8_import(
+    filename: &str,
+    content: &str,
+    known_tracks: &[Track],
+) -> Result<(String, String, Vec<Track>), String> {
+    let fallback_name = std::path::Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_end_matches(".1music").trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Imported Playlist")
+        .to_string();
+
+    let mut name = fallback_name;
+    let mut description = String::new();
+    let mut tracks = Vec::new();
+    let mut pending_embedded: Option<Track> = None;
+    let mut pending_extinf_title: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.eq_ignore_ascii_case("#EXTM3U") {
+            continue;
+        }
+        if let Some(pl_name) = line.strip_prefix("#PLAYLIST:") {
+            let trimmed = pl_name.trim();
+            if !trimmed.is_empty() {
+                name = trimmed.to_string();
+            }
+            continue;
+        }
+        if let Some(desc) = line.strip_prefix("#1MUSIC-DESC:") {
+            description = desc.trim().to_string();
+            continue;
+        }
+        if let Some(raw_json) = line.strip_prefix("#1MUSIC-TRACK:") {
+            if let Ok(tr) = serde_json::from_str::<Track>(raw_json.trim()) {
+                pending_embedded = Some(tr);
+            }
+            continue;
+        }
+        if let Some(extinf) = line.strip_prefix("#EXTINF:") {
+            if let Some((_, label)) = extinf.split_once(',') {
+                let cleaned = label.trim();
+                if !cleaned.is_empty() {
+                    pending_extinf_title = Some(cleaned.to_string());
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+
+        // Media reference line
+        if let Some(tr) = pending_embedded.take() {
+            pending_extinf_title = None;
+            tracks.push(tr);
+            continue;
+        }
+
+        // Match external M3U8 entry against local library / saved tracks by path, filename stem, or Artist - Title
+        let ext_title = pending_extinf_title.take();
+        let line_stem = std::path::Path::new(line)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_lowercase());
+        let matched = known_tracks.iter().find(|cand| {
+            if let Some(ref lp) = cand.local_path {
+                if lp == line {
+                    return true;
+                }
+            }
+            if let Some(ref stem) = line_stem {
+                let combo = format!("{} - {}", cand.singer, cand.name).to_lowercase();
+                if &combo == stem || cand.name.to_lowercase() == *stem {
+                    return true;
+                }
+            }
+            if let Some(ref label) = ext_title {
+                let lower = label.to_lowercase();
+                let combo = format!("{} - {}", cand.singer, cand.name).to_lowercase();
+                if combo == lower || cand.name.to_lowercase() == lower {
+                    return true;
+                }
+            }
+            false
+        });
+        if let Some(found) = matched {
+            tracks.push(found.clone());
+        }
+    }
+
+    if let Some(tr) = pending_embedded.take() {
+        tracks.push(tr);
+    }
+
+    Ok((name, description, tracks))
+}
+
+async fn import_playlist(
+    State(st): State<AppState>,
+    Json(req): Json<ImportPlaylistRequest>,
+) -> impl IntoResponse {
+    let trimmed = req.content.trim();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "playlist file is empty" })),
+        )
+            .into_response();
+    }
+
+    let parsed: Result<(String, String, Vec<Track>), String> = if trimmed.starts_with('{') {
+        match serde_json::from_str::<JsonPlaylistImportPayload>(trimmed) {
+            Ok(payload) => {
+                let fallback_name = std::path::Path::new(&req.filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.trim_end_matches(".1music").trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Imported Playlist")
+                    .to_string();
+                let name = payload
+                    .name
+                    .or_else(|| payload.summary.as_ref().map(|s| s.name.clone()))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fallback_name);
+                let desc = payload
+                    .description
+                    .or_else(|| payload.summary.map(|s| s.description))
+                    .unwrap_or_default();
+                Ok((name, desc, payload.tracks))
+            }
+            Err(e) => Err(format!("invalid playlist JSON: {e}")),
+        }
+    } else {
+        let local = st.local_library.clone();
+        let mut known = tokio::task::spawn_blocking(move || local.list_tracks())
+            .await
+            .unwrap_or_default();
+        known.extend(st.storage.list_saved());
+        parse_m3u8_import(&req.filename, trimmed, &known)
+    };
+
+    match parsed {
+        Ok((name, desc, tracks)) => match st.storage.create_playlist(&name, &desc, &tracks) {
+            Ok(detail) => {
+                let _ = st.events.send(ServerEvent::PlaylistsUpdated);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "playlist": detail,
+                        "playlists": st.storage.list_playlists(),
+                    })),
+                )
+                    .into_response()
+            }
+            Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+        },
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Play History, Search History & Per-Track Lyric Offsets (v0.6.0)
+// -----------------------------------------------------------------------------
+
+async fn list_play_history(
+    State(st): State<AppState>,
+    Query(q): Query<HistoryQuery>,
+) -> Json<Value> {
+    let entries = st.storage.list_play_history(q.limit.unwrap_or(50));
+    Json(json!({ "entries": entries }))
+}
+
+async fn clear_play_history(State(st): State<AppState>) -> impl IntoResponse {
+    match st.storage.clear_play_history() {
+        Ok(()) => {
+            let _ = st.events.send(ServerEvent::HistoryUpdated);
+            (StatusCode::OK, Json(json!({ "ok": true, "entries": [] }))).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_search_history(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({ "queries": st.storage.list_search_history() }))
+}
+
+async fn record_search_history(
+    State(st): State<AppState>,
+    Json(req): Json<RecordSearchQueryRequest>,
+) -> impl IntoResponse {
+    match st.storage.record_search_query(&req.query) {
+        Ok(queries) => (StatusCode::OK, Json(json!({ "queries": queries }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_search_history(
+    State(st): State<AppState>,
+    Query(q): Query<SearchHistoryDeleteQuery>,
+) -> impl IntoResponse {
+    if let Some(target) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match st.storage.remove_search_query(target) {
+            Ok(queries) => (StatusCode::OK, Json(json!({ "queries": queries }))).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        }
+    } else {
+        match st.storage.clear_search_history() {
+            Ok(()) => (StatusCode::OK, Json(json!({ "queries": [] }))).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+async fn get_lyric_offset(State(st): State<AppState>, Path(id): Path<String>) -> Json<Value> {
+    Json(json!({
+        "trackId": id,
+        "offsetMs": st.storage.get_lyric_offset_ms(&id),
+    }))
+}
+
+async fn set_lyric_offset(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<LyricOffsetRequest>,
+) -> impl IntoResponse {
+    match st.storage.set_lyric_offset_ms(&id, req.offset_ms) {
+        Ok(clamped) => (
+            StatusCode::OK,
+            Json(json!({ "trackId": id, "offsetMs": clamped })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::QualityInfo;
 
-    #[tokio::test]
-    async fn api_sets_csp_and_blocks_untrusted_origins() {
+    fn sample_track(id: &str, name: &str) -> Track {
+        Track {
+            id: id.into(),
+            source: Platform::Kw,
+            songmid: id.into(),
+            name: name.into(),
+            singer: "Beyond".into(),
+            album_name: "乐与怒".into(),
+            album_id: "alb".into(),
+            interval: "05:26".into(),
+            duration_secs: 326.0,
+            pic_url: Some("https://img.example/cover.jpg".into()),
+            qualities: vec![QualityInfo {
+                quality: Quality::Flac,
+                size: Some("36MB".into()),
+                hash: None,
+            }],
+            hash: None,
+            copyright_id: None,
+            str_media_mid: None,
+            song_id: None,
+            lrc_url: None,
+            local_path: None,
+            plugin_id: None,
+        }
+    }
+
+    async fn spawn_test_api() -> (std::net::SocketAddr, Client, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let storage =
-            Arc::new(Storage::open(&dir.path().join("1music.db"), dir.path().join("dl")).unwrap());
+        let dl_dir = dir.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::write(dl_dir.join("Beyond - 海阔天空.mp3"), b"ID3dummy-mp3-bytes").unwrap();
+
+        let storage = Arc::new(Storage::open(&dir.path().join("1music.db"), dl_dir).unwrap());
         let client = Client::new();
         let (tx, _rx) = broadcast::channel(64);
         let sources = SourceManager::new(client.clone(), storage.clone(), tx.clone());
@@ -1017,8 +1836,16 @@ mod tests {
             proxy.clone(),
             tx.clone(),
         );
-        let downloads =
-            DownloadManager::new(client.clone(), storage.clone(), sources.clone(), tx.clone());
+        let downloads = DownloadManager::new(
+            client.clone(),
+            storage.clone(),
+            sources.clone(),
+            resolvers.clone(),
+            plugins.clone(),
+            streaming.clone(),
+            local_library.clone(),
+            tx.clone(),
+        );
 
         let state = AppState {
             client: client.clone(),
@@ -1042,8 +1869,13 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
+        (addr, client, dir)
+    }
 
-        // Streaming accounts endpoint should return NetEase, QQ Music, and YouTube Music logged out by default
+    #[tokio::test]
+    async fn api_sets_csp_and_blocks_untrusted_origins() {
+        let (addr, client, _dir) = spawn_test_api().await;
+
         let acc_resp = client
             .get(format!("http://{addr}/api/streaming/accounts"))
             .send()
@@ -1083,7 +1915,6 @@ mod tests {
             .get("access-control-allow-origin")
             .is_none());
 
-        // Allowed loopback Origin with Sec-Fetch-Site: cross-site (e.g. localhost -> 127.0.0.1) -> 200
         let local_cross = client
             .get(format!("http://{addr}/api/bootstrap"))
             .header("Origin", "http://localhost:5173")
@@ -1093,7 +1924,6 @@ mod tests {
             .unwrap();
         assert_eq!(local_cross.status(), StatusCode::OK);
 
-        // No Origin + Sec-Fetch-Site: cross-site -> 403
         let no_origin_cross = client
             .get(format!("http://{addr}/api/bootstrap"))
             .header("Sec-Fetch-Site", "cross-site")
@@ -1102,7 +1932,6 @@ mod tests {
             .unwrap();
         assert_eq!(no_origin_cross.status(), StatusCode::FORBIDDEN);
 
-        // DNS rebinding Host header -> 403
         let rebind = client
             .get(format!("http://{addr}/api/bootstrap"))
             .header("Host", "rebind.evil.example:18473")
@@ -1110,5 +1939,214 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+
+        // Player queue endpoint returns { queue, tracks, queueIndex, queueLen, playMode }
+        let queue_resp = client
+            .get(format!("http://{addr}/api/player/queue"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(queue_resp.status(), StatusCode::OK);
+        let queue_json: Value = queue_resp.json().await.unwrap();
+        assert!(queue_json.get("queue").and_then(|v| v.as_array()).is_some());
+        assert!(queue_json
+            .get("tracks")
+            .and_then(|v| v.as_array())
+            .is_some());
+        assert_eq!(
+            queue_json.get("queueIndex").and_then(|v| v.as_u64()),
+            Some(0)
+        );
+        assert_eq!(
+            queue_json.get("playMode").and_then(|v| v.as_str()),
+            Some("listloop")
+        );
+
+        let cancel_resp = client
+            .post(format!("http://{addr}/api/streaming/oauth/cancel"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        let pick_resp = client
+            .post(format!("http://{addr}/api/desktop/pick-folder"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pick_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn queue_playlists_m3u8_roundtrip_history_and_local_inspect_endpoints_work() {
+        let (addr, client, _dir) = spawn_test_api().await;
+        let t1 = sample_track("kw_1", "海阔天空");
+        let t2 = sample_track("kw_2", "光辉岁月");
+        let t3 = sample_track("kw_3", "喜欢你");
+
+        // 1. Queue mutations & bounds checks
+        let bad_empty = client
+            .post(format!("http://{addr}/api/player/queue/append"))
+            .json(&json!({ "tracks": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_empty.status(), StatusCode::BAD_REQUEST);
+
+        let appended: Value = client
+            .post(format!("http://{addr}/api/player/queue/append"))
+            .json(&json!({ "tracks": [t1, t3] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(appended["queueLen"], 2);
+
+        let enqueued: Value = client
+            .post(format!("http://{addr}/api/player/queue/next"))
+            .json(&json!({ "tracks": [t2] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(enqueued["tracks"][1]["id"], "kw_2");
+
+        let reordered: Value = client
+            .put(format!("http://{addr}/api/player/queue/reorder"))
+            .json(&json!({ "fromIndex": 2, "toIndex": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reordered["tracks"][1]["id"], "kw_3");
+
+        let oob_del = client
+            .delete(format!("http://{addr}/api/player/queue/99"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oob_del.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Playlists CRUD + M3U8 export & import roundtrip
+        let created_resp: Value = client
+            .post(format!("http://{addr}/api/playlists"))
+            .json(&json!({
+                "name": "粤语摇滚无损",
+                "description": "Beyond 精选",
+                "tracks": [t1, t2],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pl_id = created_resp["playlist"]["summary"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(created_resp["playlist"]["summary"]["trackCount"], 2);
+
+        let m3u8_export: Value = client
+            .get(format!(
+                "http://{addr}/api/playlists/{pl_id}/export?format=m3u8"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let m3u8_text = m3u8_export["content"].as_str().unwrap();
+        assert!(m3u8_text.contains("#EXTM3U"));
+        assert!(m3u8_text.contains("#PLAYLIST:粤语摇滚无损"));
+
+        let imported: Value = client
+            .post(format!("http://{addr}/api/playlists/import"))
+            .json(&json!({
+                "filename": "beyond.m3u8",
+                "content": m3u8_text,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(imported["playlist"]["summary"]["name"], "粤语摇滚无损");
+        assert_eq!(imported["playlist"]["tracks"].as_array().unwrap().len(), 2);
+
+        // 3. Search history & lyric offsets
+        let sh: Value = client
+            .post(format!("http://{addr}/api/search/history"))
+            .json(&json!({ "query": "Beyond" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sh["queries"][0], "Beyond");
+
+        let lo: Value = client
+            .put(format!("http://{addr}/api/lyrics/offset/kw_1"))
+            .json(&json!({ "offsetMs": 500 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lo["offsetMs"], 500);
+
+        // 4. Local library scan + play records history + audio inspect works
+        let local_res: Value = client
+            .post(format!("http://{addr}/api/local/scan"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let local_track = local_res["tracks"][0].clone();
+        let local_id = local_track["id"].as_str().unwrap();
+
+        let inspect_resp = client
+            .get(format!("http://{addr}/api/local/inspect/{local_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inspect_resp.status(), StatusCode::OK);
+        let inspect_json: Value = inspect_resp.json().await.unwrap();
+        assert_eq!(inspect_json["artist"], "Beyond");
+        assert_eq!(inspect_json["title"], "海阔天空");
+
+        let play_snap: Value = client
+            .post(format!("http://{addr}/api/player/play"))
+            .json(&json!({ "track": local_track }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(play_snap["status"], "playing");
+
+        let hist: Value = client
+            .get(format!("http://{addr}/api/history"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hist["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(hist["entries"][0]["playCount"], 1);
     }
 }

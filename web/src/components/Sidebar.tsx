@@ -4,6 +4,7 @@ import {
   HardDrive,
   Heart,
   Library,
+  ListMusic,
   Search,
   Settings,
   TrendingUp,
@@ -20,6 +21,7 @@ interface SidebarProps {
   onSwitchMode: (mode: AppMode) => void;
   activeDownloads: number;
   savedCount: number;
+  playlistCount?: number;
   localCount: number;
   connectedAccounts: number;
   liquidGlassEnabled: boolean;
@@ -33,6 +35,7 @@ export function Sidebar({
   onSwitchMode,
   activeDownloads,
   savedCount,
+  playlistCount = 0,
   localCount,
   connectedAccounts,
   liquidGlassEnabled,
@@ -48,6 +51,7 @@ export function Sidebar({
     { id: 'local', label: t('nav.local'), icon: HardDrive, badge: localCount || undefined },
     { id: 'downloads', label: t('nav.downloads'), icon: Download, badge: activeDownloads || undefined },
     { id: 'saved', label: t('nav.saved'), icon: Heart, badge: savedCount || undefined },
+    { id: 'playlists', label: t('nav.playlists'), icon: ListMusic, badge: playlistCount || undefined },
     { id: 'settings', label: t('nav.settings'), icon: Settings },
   ];
 
@@ -62,6 +66,7 @@ export function Sidebar({
     { id: 'rankings', label: t('nav.rankings'), icon: TrendingUp },
     { id: 'search', label: t('nav.search'), icon: Search },
     { id: 'saved', label: t('nav.saved'), icon: Heart, badge: savedCount || undefined },
+    { id: 'playlists', label: t('nav.playlists'), icon: ListMusic, badge: playlistCount || undefined },
     { id: 'settings', label: t('nav.settings'), icon: Settings },
   ];
 
@@ -69,9 +74,11 @@ export function Sidebar({
 
   return (
     <aside className="sidebar" aria-label="Primary navigation">
-      <div className="brand-row">
-        <img src="/icon.svg" alt="1Music" className="brand-mark" />
-        <span className="brand-name">1Music</span>
+      <div className="brand-row" data-tauri-drag-region>
+        <img src="/icon.svg" alt="1Music" className="brand-mark" data-tauri-drag-region />
+        <span className="brand-name" data-tauri-drag-region>
+          1Music
+        </span>
       </div>
 
       <div className="sidebar-mode-slot">

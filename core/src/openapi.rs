@@ -1,5 +1,5 @@
 use crate::api::AppState;
-use crate::models::{PlayStatus, PlayerSnapshot, ServerEvent};
+use crate::models::{LyricBundle, PlayStatus, PlayerSnapshot, ServerEvent};
 use crate::security::{build_cors_layer, openapi_guard_middleware, OpenApiSecurity};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -29,12 +29,158 @@ struct SeekQuery {
     offset: f64,
 }
 
-fn build_lx_status(snap: &PlayerSnapshot, is_collected: bool) -> Map<String, Value> {
+fn parse_lrc_entries(raw: &str) -> Vec<(f64, String)> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    for raw_line in raw.lines() {
+        let mut rest = raw_line.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let mut times = Vec::new();
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
+                break;
+            };
+            let tag = &after_open[..close_idx];
+            if let Some((min_s, sec_part)) = tag.split_once(':') {
+                if let Ok(mins) = min_s.trim().parse::<u64>() {
+                    let (sec_s, frac_s) = match sec_part.split_once(['.', ':']) {
+                        Some((s, f)) => (s, Some(f)),
+                        None => (sec_part, None),
+                    };
+                    if let Ok(secs) = sec_s.trim().parse::<u64>() {
+                        let frac = match frac_s {
+                            Some(f) if f.len() == 1 => f.parse::<f64>().ok().map(|v| v / 10.0),
+                            Some(f) if f.len() == 2 => f.parse::<f64>().ok().map(|v| v / 100.0),
+                            Some(f) if f.len() == 3 => f.parse::<f64>().ok().map(|v| v / 1000.0),
+                            Some(_) => None,
+                            None => Some(0.0),
+                        };
+                        if let Some(fr) = frac {
+                            times.push((mins as f64) * 60.0 + (secs as f64) + fr);
+                            rest = &after_open[close_idx + 1..];
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if times.is_empty() {
+            continue;
+        }
+        // Strip inline word-level `<offset,duration>` tags if present (e.g. lxlyric)
+        let mut cleaned = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '<' {
+                let mut lookahead = chars.clone();
+                let mut valid_tag = false;
+                let mut saw_digit = false;
+                for c in lookahead.by_ref() {
+                    if c == '>' {
+                        valid_tag = saw_digit;
+                        break;
+                    }
+                    if c.is_ascii_digit() || c == ',' {
+                        if c.is_ascii_digit() {
+                            saw_digit = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if valid_tag {
+                    for c in chars.by_ref() {
+                        if c == '>' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            cleaned.push(ch);
+        }
+        let text = cleaned.trim();
+        if text.is_empty() {
+            continue;
+        }
+        for t in times {
+            entries.push((t, text.to_string()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    entries
+}
+
+/// Resolve the active synced lyric line (`lyricLineText`) and full bilingual line
+/// (`lyricLineAllText`, including matching translation if available) at `progress_secs`.
+pub fn resolve_synced_lyric_lines(
+    bundle: &LyricBundle,
+    progress_secs: f64,
+    offset_ms: i64,
+) -> (String, String) {
+    let source = if !bundle.lyric.trim().is_empty() {
+        &bundle.lyric
+    } else {
+        &bundle.lxlyric
+    };
+    let main_lines = parse_lrc_entries(source);
+    if main_lines.is_empty() {
+        return (String::new(), String::new());
+    }
+    let effective = (progress_secs + (offset_ms as f64) / 1000.0).max(0.0) + 0.12;
+    let mut active_idx: Option<usize> = None;
+    for (i, (time, _)) in main_lines.iter().enumerate() {
+        if *time <= effective {
+            active_idx = Some(i);
+        } else {
+            break;
+        }
+    }
+    let Some(idx) = active_idx else {
+        return (String::new(), String::new());
+    };
+    let (line_time, ref line_text) = main_lines[idx];
+    let trans_lines = parse_lrc_entries(&bundle.tlyric);
+    if trans_lines.is_empty() {
+        return (line_text.clone(), line_text.clone());
+    }
+    let mut best_trans: Option<&str> = None;
+    let mut best_diff = 0.60f64;
+    for (t_time, t_text) in &trans_lines {
+        let diff = (*t_time - line_time).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best_trans = Some(t_text.as_str());
+        }
+    }
+    match best_trans {
+        Some(tr) if !tr.is_empty() && tr != line_text => {
+            (line_text.clone(), format!("{line_text}\n{tr}"))
+        }
+        _ => (line_text.clone(), line_text.clone()),
+    }
+}
+
+fn build_lx_status(
+    snap: &PlayerSnapshot,
+    is_collected: bool,
+    offset_ms: i64,
+) -> Map<String, Value> {
     let status_str = match snap.status {
         PlayStatus::Playing => "playing",
         PlayStatus::Paused => "paused",
         PlayStatus::Resolving => "buffering",
         PlayStatus::Failed | PlayStatus::Idle => "stopped",
+    };
+    let (lyric_line, lyric_all) = if snap.track.is_some() {
+        resolve_synced_lyric_lines(&snap.lyric, snap.progress, offset_ms)
+    } else {
+        (String::new(), String::new())
     };
 
     let mut map = Map::new();
@@ -66,8 +212,8 @@ fn build_lx_status(snap: &PlayerSnapshot, is_collected: bool) -> Map<String, Val
     map.insert("progress".into(), json!(snap.progress));
     map.insert("duration".into(), json!(snap.duration));
     map.insert("playbackRate".into(), json!(1.0));
-    map.insert("lyricLineText".into(), json!(""));
-    map.insert("lyricLineAllText".into(), json!(""));
+    map.insert("lyricLineText".into(), json!(lyric_line));
+    map.insert("lyricLineAllText".into(), json!(lyric_all));
     map.insert("collect".into(), json!(is_collected));
     map
 }
@@ -99,12 +245,17 @@ pub fn build_openapi_router(state: AppState, security: OpenApiSecurity) -> Route
 
 async fn status_handler(State(st): State<AppState>, Query(q): Query<StatusQuery>) -> Json<Value> {
     let snap = st.player.snapshot();
-    let collected = snap
+    let (collected, offset_ms) = snap
         .track
         .as_ref()
-        .map(|t| st.storage.is_saved(&t.id))
-        .unwrap_or(false);
-    let mut map = build_lx_status(&snap, collected);
+        .map(|t| {
+            (
+                st.storage.is_saved(&t.id),
+                st.storage.get_lyric_offset_ms(&t.id),
+            )
+        })
+        .unwrap_or((false, 0));
+    let mut map = build_lx_status(&snap, collected, offset_ms);
 
     if let Some(filter) = q.filter {
         let keys: HashSet<String> = filter
@@ -135,7 +286,10 @@ async fn lyric_all_handler(State(st): State<AppState>) -> Json<Value> {
 }
 
 async fn play_handler(State(st): State<AppState>) -> impl IntoResponse {
-    st.player.set_paused(false);
+    let player = st.player.clone();
+    tokio::spawn(async move {
+        player.resume_or_play().await;
+    });
     (StatusCode::OK, "OK")
 }
 
@@ -187,12 +341,17 @@ async fn subscribe_player_status_handler(
     State(st): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let snap = st.player.snapshot();
-    let collected = snap
+    let (collected, offset_ms) = snap
         .track
         .as_ref()
-        .map(|t| st.storage.is_saved(&t.id))
-        .unwrap_or(false);
-    let initial = build_lx_status(&snap, collected);
+        .map(|t| {
+            (
+                st.storage.is_saved(&t.id),
+                st.storage.get_lyric_offset_ms(&t.id),
+            )
+        })
+        .unwrap_or((false, 0));
+    let initial = build_lx_status(&snap, collected, offset_ms);
     let initial_events: Vec<Result<Event, Infallible>> = initial
         .into_iter()
         .map(|(k, v)| {
@@ -206,12 +365,12 @@ async fn subscribe_player_status_handler(
     let rx = st.events.subscribe();
     let live = BroadcastStream::new(rx).filter_map(move |msg| match msg {
         Ok(ServerEvent::Player(s)) => {
-            let col = s
+            let (col, off) = s
                 .track
                 .as_ref()
-                .map(|t| storage.is_saved(&t.id))
-                .unwrap_or(false);
-            let status_map = build_lx_status(&s, col);
+                .map(|t| (storage.is_saved(&t.id), storage.get_lyric_offset_ms(&t.id)))
+                .unwrap_or((false, 0));
+            let status_map = build_lx_status(&s, col, off);
             let payload = serde_json::to_string(&Value::Object(status_map)).unwrap_or_default();
             Some(Ok(Event::default().event("status").data(payload)))
         }
@@ -262,8 +421,16 @@ mod tests {
             proxy.clone(),
             tx.clone(),
         );
-        let downloads =
-            DownloadManager::new(client.clone(), storage.clone(), sources.clone(), tx.clone());
+        let downloads = DownloadManager::new(
+            client.clone(),
+            storage.clone(),
+            sources.clone(),
+            resolvers.clone(),
+            plugins.clone(),
+            streaming.clone(),
+            local_library.clone(),
+            tx.clone(),
+        );
 
         let state = AppState {
             client,
@@ -383,5 +550,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn synced_lyric_resolution_handles_bilingual_word_tags_and_offset() {
+        let bundle = LyricBundle {
+            lyric: "[ti:Test]\n[00:05.00]First line\n[00:12.50]<0,200>Second <200,300>line\n"
+                .into(),
+            tlyric: "[00:05.10]第一行\n[00:12.55]第二行\n".into(),
+            rlyric: String::new(),
+            lxlyric: String::new(),
+        };
+
+        assert_eq!(
+            resolve_synced_lyric_lines(&bundle, 2.0, 0),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            resolve_synced_lyric_lines(&bundle, 6.0, 0),
+            ("First line".into(), "First line\n第一行".into())
+        );
+        assert_eq!(
+            resolve_synced_lyric_lines(&bundle, 13.0, 0),
+            ("Second line".into(), "Second line\n第二行".into())
+        );
+        // With -1500ms offset, at 13.0s effective time is 11.5s -> still on First line
+        assert_eq!(
+            resolve_synced_lyric_lines(&bundle, 13.0, -1500),
+            ("First line".into(), "First line\n第一行".into())
+        );
     }
 }

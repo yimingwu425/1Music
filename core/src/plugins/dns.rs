@@ -131,6 +131,57 @@ pub async fn resolve_public_addrs_any_domain(
     Ok(addrs)
 }
 
+/// Returns true for IP addresses safe for proxied audio streaming:
+/// allows globally routable public IPs plus Clash/Surge/Mihomo Fake-IP (`198.18.0.0/15`)
+/// and Tailscale/CGNAT (`100.64.0.0/10`), while still blocking loopback, RFC1918 private,
+/// link-local/cloud metadata, and other non-routable ranges.
+pub fn is_safe_stream_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_safe_stream_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_safe_stream_v4(mapped);
+            }
+            if let Some(compat) = v6.to_ipv4() {
+                return is_safe_stream_v4(compat);
+            }
+            is_public_v6(v6)
+        }
+    }
+}
+
+fn is_safe_stream_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, _c, _d] = ip.octets();
+    // Allow Clash/Surge/Mihomo Fake-IP (198.18.0.0/15) and Tailscale/CGNAT (100.64.0.0/10)
+    if (a == 198 && (b == 18 || b == 19)) || (a == 100 && (64..=127).contains(&b)) {
+        return true;
+    }
+    is_public_v4(ip)
+}
+
+/// Resolve hostname for audio streaming and validate that EVERY returned address passes
+/// `is_safe_stream_ip` (allowing Fake-IP/CGNAT while blocking loopback, RFC1918, and link-local/metadata).
+pub async fn resolve_stream_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.is_empty() {
+        return Err("PERMISSION_DENIED".into());
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        if !is_safe_stream_ip(ip) {
+            return Err("PERMISSION_DENIED".into());
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
+        .await
+        .map_err(|_| "NETWORK_REQUEST_FAILED".to_string())?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !is_safe_stream_ip(a.ip())) {
+        return Err("PERMISSION_DENIED".into());
+    }
+    Ok(addrs)
+}
+
 /// Resolve hostname and validate that EVERY returned address is a public IP.
 /// The caller pins these exact addresses to the HTTP socket so there is no second DNS lookup.
 pub async fn resolve_public_addrs(
@@ -171,5 +222,29 @@ mod tests {
         assert!(is_public_ip("1.1.1.1".parse().unwrap()));
         assert!(is_public_ip("8.8.8.8".parse().unwrap()));
         assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn stream_ip_allows_fake_ip_and_cgnat_while_blocking_private_and_loopback() {
+        assert!(is_safe_stream_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_safe_stream_ip("198.19.255.254".parse().unwrap()));
+        assert!(is_safe_stream_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_safe_stream_ip("100.127.255.254".parse().unwrap()));
+        assert!(is_safe_stream_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_safe_stream_ip("2606:4700:4700::1111".parse().unwrap()));
+
+        assert!(!is_safe_stream_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_safe_stream_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_safe_stream_ip("172.16.0.1".parse().unwrap()));
+        assert!(!is_safe_stream_ip("192.168.1.1".parse().unwrap()));
+        assert!(!is_safe_stream_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_safe_stream_ip("::1".parse().unwrap()));
+        assert!(!is_safe_stream_ip("fe80::1".parse().unwrap()));
+        assert!(!is_safe_stream_ip("fc00::1".parse().unwrap()));
+        assert!(!is_safe_stream_ip("fd12::1".parse().unwrap()));
+        assert!(!is_safe_stream_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_safe_stream_ip(
+            "::ffff:169.254.169.254".parse().unwrap()
+        ));
     }
 }

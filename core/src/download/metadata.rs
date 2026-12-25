@@ -39,6 +39,19 @@ pub fn build_track_filename(track: &Track, ext: &str) -> String {
     }
 }
 
+pub fn detect_cover_mime(bytes: &[u8]) -> Option<MimeType> {
+    if bytes.len() < 16 || bytes.len() > 10 * 1024 * 1024 {
+        return None;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(MimeType::Jpeg)
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some(MimeType::Png)
+    } else {
+        None
+    }
+}
+
 pub async fn fetch_cover_bytes(
     client: &Client,
     pic_url: Option<&str>,
@@ -54,21 +67,8 @@ pub async fn fetch_cover_bytes(
     if !resp.status().is_success() {
         return None;
     }
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
     let bytes = resp.bytes().await.ok()?.to_vec();
-    if bytes.len() < 16 || bytes.len() > 10 * 1024 * 1024 {
-        return None;
-    }
-    let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) || content_type.contains("png") {
-        MimeType::Png
-    } else {
-        MimeType::Jpeg
-    };
+    let mime = detect_cover_mime(&bytes)?;
     Some((bytes, mime))
 }
 
@@ -195,5 +195,25 @@ mod tests {
             Some("[00:01.00]故事的小黄花")
         );
         assert_eq!(tag.pictures().len(), 1);
+    }
+
+    #[test]
+    fn detects_jpeg_and_png_and_rejects_webp_gif_html() {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.resize(32, 0);
+        assert_eq!(detect_cover_mime(&jpeg), Some(MimeType::Jpeg));
+
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.resize(32, 0);
+        assert_eq!(detect_cover_mime(&png), Some(MimeType::Png));
+
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00";
+        assert_eq!(detect_cover_mime(webp), None);
+
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        assert_eq!(detect_cover_mime(gif), None);
+
+        let html = b"<!DOCTYPE html><html><body>404</body></html>";
+        assert_eq!(detect_cover_mime(html), None);
     }
 }

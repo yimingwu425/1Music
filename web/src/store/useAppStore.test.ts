@@ -1,4 +1,4 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   api,
@@ -8,12 +8,15 @@ import {
   type ServerEvent,
   type Track,
 } from '../api/client';
+import { audioReactiveEngine } from '../motion/audioReactive';
 import { useAppStore } from './useAppStore';
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
   url: string;
   onmessage: ((ev: MessageEvent) => void) | null = null;
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
   closed = false;
 
   constructor(url: string) {
@@ -25,6 +28,14 @@ class MockEventSource {
     this.onmessage?.({ data: JSON.stringify(event) } as MessageEvent);
   }
 
+  triggerError() {
+    this.onerror?.();
+  }
+
+  triggerOpen() {
+    this.onopen?.();
+  }
+
   close() {
     this.closed = true;
   }
@@ -33,16 +44,28 @@ class MockEventSource {
 class MockAudio {
   static instances: MockAudio[] = [];
   preload = '';
-  src = '';
+  crossOrigin: string | null = null;
+  private _src = '';
   currentTime = 0;
   duration = 240;
   volume = 1;
   paused = true;
+  ended = false;
+  readyState = 0;
   error: { code: number } | null = null;
   private listeners = new Map<string, Set<() => void>>();
 
   constructor() {
     MockAudio.instances.push(this);
+  }
+
+  get src() {
+    return this._src;
+  }
+
+  set src(val: string) {
+    this._src = val;
+    this.readyState = 0;
   }
 
   addEventListener(type: string, cb: () => void) {
@@ -56,6 +79,7 @@ class MockAudio {
 
   play = vi.fn(async () => {
     this.paused = false;
+    if (this.readyState === 0) this.readyState = 4;
   });
 
   pause = vi.fn(() => {
@@ -63,10 +87,16 @@ class MockAudio {
   });
 
   removeAttribute(name: string) {
-    if (name === 'src') this.src = '';
+    if (name === 'src') {
+      this._src = '';
+      this.readyState = 0;
+    }
   }
 
   dispatch(type: string) {
+    if (type === 'loadedmetadata' && this.readyState === 0) {
+      this.readyState = 1;
+    }
     this.listeners.get(type)?.forEach((cb) => cb());
   }
 }
@@ -83,6 +113,20 @@ const SAMPLE_TRACK: Track = {
   durationSecs: 269,
   picUrl: 'https://img.example.test/cover.jpg',
   qualities: [{ type: 'flac' }, { type: '320k' }],
+};
+
+const SECOND_TRACK: Track = {
+  id: 'wy_2002',
+  source: 'wy',
+  songmid: '2002',
+  name: '稻香',
+  singer: '周杰伦',
+  albumName: '魔杰座',
+  albumId: 'alb_2',
+  interval: '03:43',
+  durationSecs: 223,
+  picUrl: 'https://img.example.test/cover2.jpg',
+  qualities: [{ type: '320k' }],
 };
 
 const SAMPLE_DOWNLOAD: DownloadTask = {
@@ -161,6 +205,15 @@ describe('useAppStore', () => {
     vi.spyOn(api, 'removeSaved').mockResolvedValue({ ok: true, count: 0 });
     vi.spyOn(api, 'enqueueDownloads').mockResolvedValue({ tasks: [SAMPLE_DOWNLOAD] });
     vi.spyOn(api, 'playerCommand').mockResolvedValue(makeBootstrap().player);
+    vi.spyOn(api, 'playTrack').mockResolvedValue(makeBootstrap().player);
+    vi.spyOn(api, 'getPlayerQueue').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, SECOND_TRACK],
+      queue: [SAMPLE_TRACK, SECOND_TRACK],
+      queueIndex: 0,
+      queueLen: 2,
+      playMode: 'listloop',
+    });
+    vi.spyOn(api, 'listLocalTracks').mockResolvedValue({ tracks: [] });
     vi.spyOn(api, 'reportDecodeError').mockResolvedValue(makeBootstrap().player);
     vi.spyOn(api, 'updateSettings').mockImplementation(async (patch) => ({
       ...makeBootstrap().settings,
@@ -169,10 +222,12 @@ describe('useAppStore', () => {
   });
 
   afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  it('hydrates state from bootstrap and applies appearance theme to DOM', async () => {
+  it('hydrates state from bootstrap, refreshes localTracks/queue, avoids audio crossOrigin, and applies theme', async () => {
     const { result, unmount } = renderHook(() => useAppStore());
 
     await waitFor(() => {
@@ -184,6 +239,9 @@ describe('useAppStore', () => {
     expect(localStorage.getItem('1music.appearance')).toBe('dark');
     expect(result.current.openApiUrl).toBe('http://127.0.0.1:23330');
     expect(result.current.openApiToken).toBe('secret-session-token');
+    expect(MockAudio.instances[0].crossOrigin).toBeNull();
+    expect(api.listLocalTracks).toHaveBeenCalled();
+    expect(api.getPlayerQueue).toHaveBeenCalled();
     expect(MockEventSource.instances).toHaveLength(1);
     expect(MockEventSource.instances[0].url).toBe('/api/events');
 
@@ -191,7 +249,7 @@ describe('useAppStore', () => {
     expect(MockEventSource.instances[0].closed).toBe(true);
   });
 
-  it('handles SSE events for player failure deduplication, downloads, settings, and saved refresh', async () => {
+  it('handles SSE events for player failure deduplication, completed download local refresh, settings, and saved refresh', async () => {
     const { result } = renderHook(() => useAppStore());
     await waitFor(() => expect(result.current.sources.state).toBe('ready'));
 
@@ -219,12 +277,14 @@ describe('useAppStore', () => {
     expect(result.current.toasts[0].tone).toBe('error');
     expect(result.current.toasts[0].text).toBe('解析失败');
 
-    // Download added, updated, and removed via SSE
+    // Download added, completed (triggers localTracks refresh), and removed via SSE
+    vi.mocked(api.listLocalTracks).mockClear();
     act(() => {
       es.emit({ type: 'download', payload: SAMPLE_DOWNLOAD });
     });
     expect(result.current.downloads).toHaveLength(1);
     expect(result.current.downloads[0].progress).toBe(40);
+    expect(api.listLocalTracks).not.toHaveBeenCalled();
 
     act(() => {
       es.emit({
@@ -234,18 +294,20 @@ describe('useAppStore', () => {
     });
     expect(result.current.downloads).toHaveLength(1);
     expect(result.current.downloads[0].status).toBe('completed');
+    expect(api.listLocalTracks).toHaveBeenCalledTimes(1);
 
     act(() => {
       es.emit({ type: 'download_removed', payload: { ids: [SAMPLE_DOWNLOAD.id] } });
     });
     expect(result.current.downloads).toHaveLength(0);
 
-    // Settings event updates DOM theme
+    // Settings event updates DOM theme and refreshes localTracks when downloadDir changes
+    vi.mocked(api.listLocalTracks).mockClear();
     act(() => {
       es.emit({
         type: 'settings',
         payload: {
-          downloadDir: '/tmp',
+          downloadDir: '/tmp/new-music-dir',
           language: 'en',
           appearance: 'light',
           playQuality: 'flac',
@@ -263,6 +325,7 @@ describe('useAppStore', () => {
     expect(result.current.settings.language).toBe('en');
     expect(result.current.settings.playQuality).toBe('flac');
     expect(document.documentElement.dataset.theme).toBe('light');
+    expect(api.listLocalTracks).toHaveBeenCalledTimes(1);
 
     // saved_updated triggers refreshSaved()
     act(() => {
@@ -318,19 +381,22 @@ describe('useAppStore', () => {
     });
   });
 
-  it('handles play/pause/retry, seek, volume, quality switch, and keyboard shortcuts', async () => {
+  it('handles play/pause/retry, seek, volume, quality switch, playMode, queue jump, and keyboard shortcuts', async () => {
     const playingSnap: PlayerSnapshot = {
       ...makeBootstrap().player,
       status: 'playing',
       track: SAMPLE_TRACK,
       streamUrl: '/api/stream/tok1',
       duration: 269,
+      queueLen: 2,
     };
     vi.spyOn(api, 'bootstrap').mockResolvedValue(makeBootstrap({ player: playingSnap }));
     vi.spyOn(api, 'playerCommand').mockResolvedValue(playingSnap);
+    vi.spyOn(api, 'playTrack').mockResolvedValue({ ...playingSnap, track: SECOND_TRACK });
 
     const { result } = renderHook(() => useAppStore());
     await waitFor(() => expect(result.current.player.status).toBe('playing'));
+    await waitFor(() => expect(result.current.queue).toHaveLength(2));
 
     // Live playback quality switch updates setting and invokes player quality command
     await act(async () => {
@@ -338,6 +404,18 @@ describe('useAppStore', () => {
     });
     expect(api.updateSettings).toHaveBeenCalledWith({ playQuality: 'flac' });
     expect(api.playerCommand).toHaveBeenCalledWith('quality', { quality: 'flac' });
+
+    // PlayMode change invokes player mode command
+    await act(async () => {
+      await result.current.setPlayMode('shuffle');
+    });
+    expect(api.playerCommand).toHaveBeenCalledWith('mode', { playMode: 'shuffle' });
+
+    // Jumping to a queue track invokes playTrack without replacing queue
+    await act(async () => {
+      await result.current.jumpQueueTrack(SECOND_TRACK);
+    });
+    expect(api.playTrack).toHaveBeenCalledWith(SECOND_TRACK, undefined);
 
     // Space toggles play -> pause
     act(() => {
@@ -366,6 +444,16 @@ describe('useAppStore', () => {
     expect(api.playerCommand).toHaveBeenCalledWith('seek', { offset: 42 });
     expect(api.playerCommand).toHaveBeenCalledWith('volume', { volume: 0.5 });
 
+    // Rapid volume dragging updates audio immediately while throttling backend requests
+    vi.mocked(api.playerCommand).mockClear();
+    await act(async () => {
+      await result.current.setVolume(0.55);
+      await result.current.setVolume(0.6);
+      await result.current.setVolume(0.65);
+    });
+    expect(MockAudio.instances[0].volume).toBe(0.65);
+    expect(api.playerCommand).not.toHaveBeenCalled();
+
     // Failed state retries on togglePlayPause
     const es = MockEventSource.instances[0];
     act(() => {
@@ -379,17 +467,25 @@ describe('useAppStore', () => {
     });
     expect(api.playerCommand).toHaveBeenCalledWith('retry');
 
-    // Space inside <input> should NOT trigger playback command
+    // Space inside <input>, role="button", and role="slider" should NOT trigger playback command
     vi.mocked(api.playerCommand).mockClear();
     const input = document.createElement('input');
-    document.body.appendChild(input);
+    const roleBtn = document.createElement('div');
+    roleBtn.setAttribute('role', 'button');
+    const roleSlider = document.createElement('div');
+    roleSlider.setAttribute('role', 'slider');
+    document.body.append(input, roleBtn, roleSlider);
     act(() => {
       input.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', bubbles: true }));
+      roleBtn.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', bubbles: true }));
+      roleSlider.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', bubbles: true }));
     });
     expect(api.playerCommand).not.toHaveBeenCalled();
-    document.body.removeChild(input);
+    input.remove();
+    roleBtn.remove();
+    roleSlider.remove();
 
-    // Audio ended advances to next track; Audio decode error reports MEDIA_ERR_DECODE
+    // Audio ended advances to next track; Audio decode error reports MEDIA_ERR_DECODE with streamUrl
     const audio = MockAudio.instances[0];
     act(() => {
       audio.dispatch('ended');
@@ -400,7 +496,131 @@ describe('useAppStore', () => {
       audio.error = { code: 3 };
       audio.dispatch('error');
     });
-    expect(api.reportDecodeError).toHaveBeenCalledWith('MEDIA_ERR_DECODE');
+    expect(api.reportDecodeError).toHaveBeenCalledWith('MEDIA_ERR_DECODE', '/api/stream/tok1');
+  });
+
+  it('defers hydration seek until loadedmetadata, reconciles server seek, tracks buffering, syncs OS pause, and handles NotAllowedError', async () => {
+    const createMediaElementSource = vi.fn();
+    vi.stubGlobal(
+      'AudioContext',
+      vi.fn(() => ({ state: 'running', createMediaElementSource })),
+    );
+
+    const pausedHydration: PlayerSnapshot = {
+      ...makeBootstrap().player,
+      status: 'paused',
+      track: SAMPLE_TRACK,
+      streamUrl: '/api/stream/hydrate1',
+      progress: 55,
+      duration: 240,
+    };
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(makeBootstrap({ player: pausedHydration }));
+
+    const { result } = renderHook(() => useAppStore());
+    await waitFor(() => expect(result.current.player.streamUrl).toBe('/api/stream/hydrate1'));
+
+    // audioReactiveEngine must never hijack <audio> via createMediaElementSource
+    audioReactiveEngine.resumeIfSuspended();
+    const sample = audioReactiveEngine.sample(true, 1.5);
+    expect(sample.isPlaying).toBe(true);
+    expect(sample.energy).toBeGreaterThan(0);
+    expect(createMediaElementSource).not.toHaveBeenCalled();
+
+    const audio = MockAudio.instances[0];
+    // Never seek synchronously while readyState === 0
+    expect(audio.readyState).toBe(0);
+    expect(audio.currentTime).toBe(0);
+    expect(result.current.localProgress).toBe(55);
+
+    // Apply pending seek once loadedmetadata fires
+    act(() => {
+      audio.dispatch('loadedmetadata');
+    });
+    expect(audio.currentTime).toBe(55);
+
+    // Reconcile server-initiated seek on the same streamUrl
+    const es = MockEventSource.instances[0];
+    act(() => {
+      es.emit({
+        type: 'player',
+        payload: { ...pausedHydration, progress: 120 },
+      });
+    });
+    expect(audio.currentTime).toBe(120);
+    expect(result.current.localProgress).toBe(120);
+
+    // NotAllowedError pauses cleanly and pushes autoplay-blocked toast
+    const notAllowed = Object.assign(new Error('play blocked'), { name: 'NotAllowedError' });
+    audio.play.mockRejectedValueOnce(notAllowed);
+    act(() => {
+      es.emit({
+        type: 'player',
+        payload: { ...pausedHydration, status: 'playing', progress: 120 },
+      });
+    });
+    await waitFor(() => {
+      expect(result.current.player.status).toBe('paused');
+      expect(api.playerCommand).toHaveBeenCalledWith('pause');
+      expect(result.current.toasts.length).toBeGreaterThan(0);
+    });
+
+    // Buffering state responds to native waiting/playing events
+    act(() => {
+      es.emit({
+        type: 'player',
+        payload: { ...pausedHydration, status: 'playing', progress: 120 },
+      });
+    });
+    await waitFor(() => expect(result.current.player.status).toBe('playing'));
+    act(() => {
+      audio.paused = false;
+      audio.dispatch('waiting');
+    });
+    expect(result.current.buffering).toBe(true);
+    act(() => {
+      audio.dispatch('playing');
+    });
+    expect(result.current.buffering).toBe(false);
+
+    // OS-initiated pause (e.g. headphone unplug) syncs UI to paused and notifies core
+    vi.mocked(api.playerCommand).mockClear();
+    act(() => {
+      audio.paused = true;
+      audio.ended = false;
+      audio.dispatch('pause');
+    });
+    expect(result.current.player.status).toBe('paused');
+    expect(api.playerCommand).toHaveBeenCalledWith('pause');
+  });
+
+  it('re-bootstraps when SSE reconnects after error and refreshes localTracks on downloadDir update', async () => {
+    const { result } = renderHook(() => useAppStore());
+    await waitFor(() => expect(result.current.sources.state).toBe('ready'));
+
+    expect(api.bootstrap).toHaveBeenCalledTimes(1);
+    const es = MockEventSource.instances[0];
+
+    // Normal initial open without prior error should not double-bootstrap
+    act(() => {
+      es.triggerOpen();
+    });
+    expect(api.bootstrap).toHaveBeenCalledTimes(1);
+
+    // Error followed by reconnect open triggers re-bootstrap
+    act(() => {
+      es.triggerError();
+      es.triggerOpen();
+    });
+    await waitFor(() => {
+      expect(api.bootstrap).toHaveBeenCalledTimes(2);
+    });
+
+    // Changing downloadDir via updateSettings refreshes localTracks
+    vi.mocked(api.listLocalTracks).mockClear();
+    await act(async () => {
+      await result.current.updateSettings({ downloadDir: '/Users/test/Music/Flac' }, true);
+    });
+    expect(api.listLocalTracks).toHaveBeenCalledTimes(1);
   });
 
   it('surfaces an error toast when updateSettings fails', async () => {
@@ -529,5 +749,177 @@ describe('useAppStore', () => {
     });
     expect(result.current.plugins).toHaveLength(1);
     expect(result.current.plugins[0].id).toBe('com.demo.plugin');
+  });
+
+  it('handles v0.6.0 queue mutations, personal playlists, mute memory, playback rate, EOT sleep timer, and keyboard shortcuts', async () => {
+    const playingSnap: PlayerSnapshot = {
+      ...makeBootstrap().player,
+      status: 'playing',
+      track: SAMPLE_TRACK,
+      streamUrl: '/api/stream/tok_v060',
+      duration: 269,
+      volume: 0.42,
+      queueIndex: 0,
+      queueLen: 1,
+    };
+
+    const playlistSummary = {
+      id: 'pl_test',
+      name: '深夜循环',
+      description: '',
+      coverUrl: SAMPLE_TRACK.picUrl ?? null,
+      trackCount: 2,
+      totalDurationSecs: 492,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    vi.spyOn(api, 'bootstrap').mockResolvedValue(
+      makeBootstrap({
+        player: playingSnap,
+        searchHistory: ['周杰伦'],
+        history: [{ track: SAMPLE_TRACK, playCount: 2, lastPlayedAt: 1000 }],
+      }),
+    );
+    vi.spyOn(api, 'playerCommand').mockImplementation(async (action, extra) => ({
+      ...playingSnap,
+      status: action === 'pause' ? 'paused' : 'playing',
+      volume: extra?.volume ?? playingSnap.volume,
+      playMode: extra?.playMode ?? playingSnap.playMode,
+    }));
+    vi.spyOn(api, 'enqueueNext').mockResolvedValue({
+      tracks: [SAMPLE_TRACK, SECOND_TRACK],
+      queue: [SAMPLE_TRACK, SECOND_TRACK],
+      queueIndex: 0,
+      queueLen: 2,
+      playMode: 'listloop',
+    });
+    vi.spyOn(api, 'reorderQueue').mockResolvedValue({
+      tracks: [SECOND_TRACK, SAMPLE_TRACK],
+      queue: [SECOND_TRACK, SAMPLE_TRACK],
+      queueIndex: 1,
+      queueLen: 2,
+      playMode: 'listloop',
+    });
+    vi.spyOn(api, 'clearQueue').mockResolvedValue({
+      tracks: [SAMPLE_TRACK],
+      queue: [SAMPLE_TRACK],
+      queueIndex: 0,
+      queueLen: 1,
+      playMode: 'listloop',
+    });
+    vi.spyOn(api, 'createPlaylist').mockResolvedValue({
+      playlist: { summary: playlistSummary, tracks: [SAMPLE_TRACK, SECOND_TRACK] },
+      playlists: [playlistSummary],
+    });
+    vi.spyOn(api, 'deletePlaylist').mockResolvedValue({
+      ok: true,
+      playlists: [],
+    });
+    vi.spyOn(api, 'listPlaylists').mockResolvedValue({ playlists: [playlistSummary] });
+    vi.spyOn(api, 'listHistory').mockResolvedValue({
+      entries: [{ track: SECOND_TRACK, playCount: 1, lastPlayedAt: 2000 }],
+    });
+
+    const { result } = renderHook(() => useAppStore());
+    await waitFor(() => expect(result.current.player.status).toBe('playing'));
+
+    expect(result.current.searchHistory).toEqual(['周杰伦']);
+    expect(result.current.history).toHaveLength(1);
+
+    // Enqueue Next & Reorder & Save Queue as Playlist
+    await act(async () => {
+      await result.current.enqueueNext(SECOND_TRACK);
+    });
+    expect(api.enqueueNext).toHaveBeenCalledWith([SECOND_TRACK]);
+    expect(result.current.queue).toHaveLength(2);
+
+    await act(async () => {
+      await result.current.reorderQueue(0, 1);
+    });
+    expect(result.current.queueIndex).toBe(1);
+
+    await act(async () => {
+      const savedOk = await result.current.saveQueueAsPlaylist('深夜循环', [
+        SAMPLE_TRACK,
+        SECOND_TRACK,
+      ]);
+      expect(savedOk).toBe(true);
+    });
+    expect(result.current.playlists).toHaveLength(1);
+    expect(result.current.playlists[0].name).toBe('深夜循环');
+
+    // SSE playlists_updated & history_updated
+    await act(async () => {
+      await result.current.deletePlaylist('pl_test');
+    });
+    expect(result.current.playlists).toHaveLength(0);
+
+    const es = MockEventSource.instances[0];
+    act(() => {
+      es.emit({ type: 'playlists_updated' });
+      es.emit({ type: 'history_updated' });
+    });
+    await waitFor(() => {
+      expect(result.current.playlists).toHaveLength(1);
+      expect(result.current.history[0].track.id).toBe(SECOND_TRACK.id);
+    });
+
+    // Mute remembers pre-mute volume (0.42) instead of resetting to 0.85
+    await act(async () => {
+      await result.current.toggleMute();
+    });
+    expect(result.current.player.volume).toBe(0);
+    await act(async () => {
+      await result.current.toggleMute();
+    });
+    expect(result.current.player.volume).toBeCloseTo(0.42);
+
+    // Playback speed cycles 1 -> 1.25 -> 1.5 -> 0.75 -> 1
+    act(() => {
+      result.current.cyclePlaybackRate();
+    });
+    expect(result.current.playbackRate).toBe(1.25);
+
+    // Keyboard shortcuts: U opens queue, ? opens shortcuts, Escape closes shortcuts -> queue -> detail in priority order
+    act(() => {
+      result.current.setDetailOpen(true);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'u' }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '?' }));
+    });
+    expect(result.current.detailOpen).toBe(true);
+    expect(result.current.queueOpen).toBe(true);
+    expect(result.current.shortcutsOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(result.current.shortcutsOpen).toBe(false);
+    expect(result.current.queueOpen).toBe(true);
+    expect(result.current.detailOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(result.current.queueOpen).toBe(false);
+    expect(result.current.detailOpen).toBe(true);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(result.current.detailOpen).toBe(false);
+
+    // Sleep Timer 'eot' pauses at end of track instead of calling 'next'
+    vi.mocked(api.playerCommand).mockClear();
+    act(() => {
+      result.current.setSleepTimer('eot');
+    });
+    expect(result.current.sleepTimerMode).toBe('eot');
+    act(() => {
+      MockAudio.instances[0].dispatch('ended');
+    });
+    expect(result.current.sleepTimerMode).toBe('off');
+    expect(api.playerCommand).toHaveBeenCalledWith('pause');
+    expect(api.playerCommand).not.toHaveBeenCalledWith('next');
   });
 });

@@ -36,6 +36,15 @@ pub fn eapi_decrypt(raw: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|_| "EAPI response decrypt failed".to_string())
 }
 
+pub fn parse_eapi_json(bytes: &[u8]) -> Result<Value, String> {
+    if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
+        return Ok(val);
+    }
+    let decrypted = eapi_decrypt(bytes)?;
+    serde_json::from_slice::<Value>(&decrypted)
+        .map_err(|e| format!("NetEase JSON parse error: {e}"))
+}
+
 pub async fn search(
     client: &Client,
     query: &str,
@@ -50,6 +59,7 @@ pub async fn search(
         "limit": page_size,
         "offset": offset,
         "total": true,
+        "e_r": false,
     });
     let params = eapi_encrypt("/api/cloudsearch/pc", &payload)?;
 
@@ -65,7 +75,8 @@ pub async fn search(
         .await
         .map_err(|e| e.to_string())?;
 
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let val = parse_eapi_json(&bytes)?;
     let songs = val
         .pointer("/result/songs")
         .and_then(|v| v.as_array())
@@ -199,7 +210,8 @@ pub async fn fetch_lyric(client: &Client, track: &Track) -> Result<LyricBundle, 
         "kv": 0,
         "yv": 0,
         "ytv": 0,
-        "yrv": 0
+        "yrv": 0,
+        "e_r": false
     });
     let params = eapi_encrypt("/api/song/lyric/v1", &payload)?;
     let resp = client
@@ -210,7 +222,8 @@ pub async fn fetch_lyric(client: &Client, track: &Track) -> Result<LyricBundle, 
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let val = parse_eapi_json(&bytes)?;
 
     let lyric = val
         .pointer("/lrc/lyric")
@@ -256,5 +269,21 @@ mod tests {
         let raw = hex::decode(&enc).unwrap();
         let dec_raw = eapi_decrypt(&raw).unwrap();
         assert_eq!(String::from_utf8(dec_raw).unwrap(), dec_hex_str);
+    }
+
+    #[test]
+    fn parse_eapi_json_accepts_plaintext_and_encrypted_bodies() {
+        let body = br#"{"code":200,"result":{"songs":[]}}"#;
+        let plain = parse_eapi_json(body).unwrap();
+        assert_eq!(plain.get("code").and_then(|v| v.as_i64()), Some(200));
+
+        let encryptor = Encryptor::<Aes128>::new_from_slice(EAPI_KEY).unwrap();
+        let ciphertext = encryptor.encrypt_padded_vec_mut::<Pkcs7>(body);
+        let from_raw = parse_eapi_json(&ciphertext).unwrap();
+        assert_eq!(from_raw.get("code").and_then(|v| v.as_i64()), Some(200));
+
+        let hex_cipher = hex::encode_upper(&ciphertext);
+        let from_hex = parse_eapi_json(hex_cipher.as_bytes()).unwrap();
+        assert_eq!(from_hex.get("code").and_then(|v| v.as_i64()), Some(200));
     }
 }

@@ -1,5 +1,6 @@
 use crate::models::{now_millis, RepoSyncSummary, SourceScriptRecord};
 use crate::storage::Storage;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
@@ -12,6 +13,12 @@ use zip::ZipArchive;
 pub const MAX_ZIP_ENTRIES: usize = 50;
 pub const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ROOT_JS_PER_REPO: usize = 16;
+
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 #[derive(Debug, Clone)]
 pub struct SourceRepoSpec {
@@ -111,6 +118,19 @@ pub fn parse_script_header(script: &str, fallback_name: &str) -> ScriptMeta {
     }
 }
 
+fn is_demo_template_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(trimmed, "示例音源" | "示例" | "模板音源" | "测试音源模板")
+        || matches!(
+            lower.as_str(),
+            "example" | "example source" | "demo source" | "template" | "template source"
+        )
+}
+
 pub fn is_valid_lx_script(script: &str) -> bool {
     if script.len() < 40 || script.len() > MAX_SCRIPT_BYTES {
         return false;
@@ -118,15 +138,35 @@ pub fn is_valid_lx_script(script: &str) -> bool {
     let has_lx = script.contains("globalThis.lx") || script.contains("lx.");
     let has_handler =
         script.contains("EVENT_NAMES") || script.contains(".on(") || script.contains("on(");
-    has_lx && has_handler
+    if !(has_lx && has_handler) {
+        return false;
+    }
+    let meta = parse_script_header(script, "");
+    !is_demo_template_name(&meta.name)
 }
 
 pub fn sha256_hex(content: &str) -> String {
     hex::encode(Sha256::digest(content.as_bytes()))
 }
 
+/// Computes a line-ending and trailing-whitespace normalized SHA-256 hash so
+/// identical copies mirrored across GitHub repositories deduplicate cleanly.
+pub fn normalized_script_hash(script: &str) -> String {
+    let normalized = script.replace("\r\n", "\n");
+    sha256_hex(normalized.trim())
+}
+
+fn encode_repo_path(path: &str) -> String {
+    path.trim_start_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| utf8_percent_encode(seg, PATH_SEGMENT_ENCODE_SET).to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn raw_mirror_urls(owner: &str, repo: &str, branch: &str, path: &str) -> Vec<String> {
-    let clean = path.trim_start_matches('/');
+    let clean = encode_repo_path(path);
     vec![
         format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{clean}"),
         format!("https://gh-proxy.org/https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{clean}"),
@@ -157,24 +197,27 @@ async fn fetch_bytes_with_mirrors(client: &Client, urls: &[String]) -> Result<Ve
 }
 
 async fn list_repo_files(client: &Client, spec: &SourceRepoSpec) -> Result<Vec<String>, String> {
-    // Prefer jsDelivr flat index (no GitHub API rate-limit)
-    let jsdelivr_url = format!(
-        "https://data.jsdelivr.com/v1/package/gh/{}/{}@{}/flat",
+    // Try GitHub Git Tree API first for up-to-date branch contents; fall back to jsDelivr
+    // flat index if GitHub is rate-limited or unreachable.
+    let gh_url = format!(
+        "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
         spec.owner, spec.repo, spec.branch
     );
     if let Ok(resp) = client
-        .get(&jsdelivr_url)
-        .timeout(Duration::from_secs(10))
+        .get(&gh_url)
+        .timeout(Duration::from_secs(6))
         .header("User-Agent", "1Music/2.0")
+        .header("Accept", "application/vnd.github+json")
         .send()
         .await
     {
         if resp.status().is_success() {
-            if let Ok(parsed) = resp.json::<JsDelivrFlat>().await {
-                let paths: Vec<String> = parsed
-                    .files
+            if let Ok(tree) = resp.json::<GitHubTreeResp>().await {
+                let paths: Vec<String> = tree
+                    .tree
                     .into_iter()
-                    .map(|f| f.name.trim_start_matches('/').to_string())
+                    .filter(|e| e.kind == "blob")
+                    .map(|e| e.path)
                     .filter(|p| !p.is_empty())
                     .collect();
                 if !paths.is_empty() {
@@ -184,28 +227,27 @@ async fn list_repo_files(client: &Client, spec: &SourceRepoSpec) -> Result<Vec<S
         }
     }
 
-    // Fallback to GitHub Git Tree API
-    let gh_url = format!(
-        "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
+    // Fallback to jsDelivr flat index (no GitHub API rate-limit)
+    let jsdelivr_url = format!(
+        "https://data.jsdelivr.com/v1/package/gh/{}/{}@{}/flat",
         spec.owner, spec.repo, spec.branch
     );
     let resp = client
-        .get(&gh_url)
+        .get(&jsdelivr_url)
         .timeout(Duration::from_secs(10))
         .header("User-Agent", "1Music/2.0")
-        .header("Accept", "application/vnd.github+json")
         .send()
         .await
         .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("GitHub tree HTTP {}", resp.status()));
+        return Err(format!("jsDelivr index HTTP {}", resp.status()));
     }
-    let tree: GitHubTreeResp = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(tree
-        .tree
+    let parsed: JsDelivrFlat = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(parsed
+        .files
         .into_iter()
-        .filter(|e| e.kind == "blob")
-        .map(|e| e.path)
+        .map(|f| f.name.trim_start_matches('/').to_string())
+        .filter(|p| !p.is_empty())
         .collect())
 }
 
@@ -279,7 +321,8 @@ pub async fn sync_single_repo(
                     return summary;
                 }
             };
-            // Group JS files by top-level subfolder and pick latest.js (falling back to last sorted versioned .js)
+            // Group JS files by top-level subfolder (skipping archive/) and pick latest.js
+            // (falling back to last sorted versioned .js).
             let mut by_folder: std::collections::BTreeMap<String, Vec<String>> =
                 std::collections::BTreeMap::new();
             for path in files {
@@ -287,6 +330,9 @@ pub async fn sync_single_repo(
                     continue;
                 }
                 if let Some((folder, _)) = path.split_once('/') {
+                    if folder.eq_ignore_ascii_case("archive") {
+                        continue;
+                    }
                     by_folder.entry(folder.to_string()).or_default().push(path);
                 }
             }
@@ -379,14 +425,17 @@ pub async fn sync_single_repo(
     let now = now_millis();
 
     for (sync_path, script) in fetched_scripts {
-        live_paths.insert(sync_path.clone());
         let fallback_name = sync_path
             .rsplit(['/', ':'])
             .next()
             .unwrap_or(&sync_path)
             .trim_end_matches(".js");
         let meta = parse_script_header(&script, fallback_name);
-        let content_hash = sha256_hex(&script);
+        if is_demo_template_name(&meta.name) {
+            continue;
+        }
+        live_paths.insert(sync_path.clone());
+        let content_hash = normalized_script_hash(&script);
         let id = format!("{}_{}", spec.id, &content_hash[..12]);
         let record = SourceScriptRecord {
             id,
@@ -441,6 +490,37 @@ send(EVENT_NAMES.inited, { status: true, sources: { kw: { actions: ['musicUrl'],
         assert_eq!(meta.version, "1.2.3");
         assert_eq!(meta.author, "TestAuthor");
         assert_eq!(meta.description, "Fast lossless source");
+    }
+
+    #[test]
+    fn rejects_demo_template_scripts_and_encodes_mirror_segments() {
+        let demo = r#"
+/*!
+ * @name 示例音源
+ * @description Nya~
+ * @version 0.0.1
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async () => "http://127.0.0.1/test.mp3");
+send(EVENT_NAMES.inited, { status: true, sources: {} });
+"#;
+        assert!(!is_valid_lx_script(demo));
+
+        let urls = raw_mirror_urls("wzh15802", "lxmusic", "main", "/[独家音源] v4.0.js");
+        assert_eq!(urls.len(), 3);
+        assert_eq!(
+            urls[0],
+            "https://raw.githubusercontent.com/wzh15802/lxmusic/main/%5B%E7%8B%AC%E5%AE%B6%E9%9F%B3%E6%BA%90%5D%20v4.0.js"
+        );
+        assert!(urls[2].ends_with("/%5B%E7%8B%AC%E5%AE%B6%E9%9F%B3%E6%BA%90%5D%20v4.0.js"));
+
+        let nested = raw_mirror_urls("pdone", "lx-music-source", "main", "flower/latest.js");
+        assert!(nested[0].ends_with("/flower/latest.js"));
+
+        assert_eq!(
+            normalized_script_hash("const a = 1;\r\n"),
+            normalized_script_hash("const a = 1;\n")
+        );
     }
 
     #[test]

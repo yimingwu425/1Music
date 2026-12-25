@@ -67,17 +67,29 @@ export function StreamingLoginModal({
   const googlePollTimerRef = useRef<number | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
-  // Stabilize parent callbacks in refs so playback re-renders never restart polling
+  // Stabilize parent callbacks & google status in refs so playback re-renders never restart polling
   const onSuccessRef = useRef(onSuccess);
   const onCloseRef = useRef(onClose);
   const tRef = useRef(t);
+  const googleStatusRef = useRef(googleState.status);
   useEffect(() => {
     onSuccessRef.current = onSuccess;
     onCloseRef.current = onClose;
     tRef.current = t;
+    googleStatusRef.current = googleState.status;
   });
 
-  // Focus dialog on mount and handle Escape / isolate Space from global playback toggle
+  const handleClose = useCallback(() => {
+    if (
+      isGooglePlatform &&
+      (googleStatusRef.current === 'pending' || googleStatusRef.current === 'launching')
+    ) {
+      void api.cancelStreamingOAuth().catch(() => {});
+    }
+    onCloseRef.current();
+  }, [isGooglePlatform]);
+
+  // Focus dialog on mount and handle Escape / isolate Space across the entire modal
   useEffect(() => {
     const prevFocus = document.activeElement as HTMLElement | null;
     dialogRef.current?.focus();
@@ -86,10 +98,14 @@ export function StreamingLoginModal({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onCloseRef.current();
-      } else if (e.code === 'Space' && e.target === dialogRef.current) {
-        e.preventDefault();
-        e.stopPropagation();
+        handleClose();
+      } else if (e.code === 'Space') {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'BUTTON') {
+          e.preventDefault();
+          e.stopPropagation();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -97,7 +113,7 @@ export function StreamingLoginModal({
       window.removeEventListener('keydown', onKeyDown, true);
       prevFocus?.focus?.();
     };
-  }, []);
+  }, [handleClose]);
 
   const qrRequestKey = isGooglePlatform
     ? null
@@ -107,6 +123,7 @@ export function StreamingLoginModal({
   useEffect(() => {
     if (!qrRequestKey) return;
     let cancelled = false;
+    let consecutiveFailures = 0;
     const clearPoll = () => {
       if (qrPollTimerRef.current !== null) {
         window.clearTimeout(qrPollTimerRef.current);
@@ -128,6 +145,7 @@ export function StreamingLoginModal({
         try {
           const poll = await api.pollStreamingQr(sessionId);
           if (cancelled) return;
+          consecutiveFailures = 0;
           if (poll.status === 'authorized') {
             if (poll.account) {
               setQrState((prev) =>
@@ -181,6 +199,11 @@ export function StreamingLoginModal({
           schedulePoll(sessionId);
         } catch (err) {
           if (cancelled) return;
+          consecutiveFailures += 1;
+          if (consecutiveFailures < 3) {
+            schedulePoll(sessionId);
+            return;
+          }
           setQrState((prev) =>
             prev && prev.key === qrRequestKey
               ? {
@@ -232,6 +255,7 @@ export function StreamingLoginModal({
   useEffect(() => {
     if (!activeGoogleSessionId) return;
     let cancelled = false;
+    let consecutiveFailures = 0;
     const clearPoll = () => {
       if (googlePollTimerRef.current !== null) {
         window.clearTimeout(googlePollTimerRef.current);
@@ -246,6 +270,7 @@ export function StreamingLoginModal({
         try {
           const poll = await api.pollStreamingOAuth(sessionId);
           if (cancelled) return;
+          consecutiveFailures = 0;
           if (poll.status === 'authorized') {
             if (poll.account) {
               setGoogleState((prev) => ({
@@ -286,6 +311,11 @@ export function StreamingLoginModal({
           schedulePoll(sessionId);
         } catch (err) {
           if (cancelled) return;
+          consecutiveFailures += 1;
+          if (consecutiveFailures < 3) {
+            schedulePoll(sessionId);
+            return;
+          }
           setGoogleState((prev) => ({
             ...prev,
             status: 'failed',
@@ -340,8 +370,13 @@ export function StreamingLoginModal({
       aria-modal="true"
       aria-label={t('streaming.modalTitle', { platform: platformName })}
       tabIndex={-1}
+      onKeyDown={(e) => {
+        if (e.code === 'Space') {
+          e.stopPropagation();
+        }
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) handleClose();
       }}
       data-testid="streaming-login-modal"
     >
@@ -359,7 +394,7 @@ export function StreamingLoginModal({
           <button
             type="button"
             className="icon-btn"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label={t('common.close')}
           >
             <X size={17} strokeWidth={2} />
@@ -398,7 +433,7 @@ export function StreamingLoginModal({
               {googleState.status === 'authorized' ? (
                 <CheckCircle2 size={32} strokeWidth={2} className="streaming-google-ok" />
               ) : googleState.status === 'launching' || googleState.status === 'pending' ? (
-                <Loader2 size={28} className="spin" />
+                <Loader2 size={28} className="spin-icon" />
               ) : (
                 <span className="streaming-google-g">G</span>
               )}
@@ -427,7 +462,7 @@ export function StreamingLoginModal({
               data-testid="streaming-google-login-btn"
             >
               {googleState.status === 'launching' ? (
-                <Loader2 size={15} className="spin" />
+                <Loader2 size={15} className="spin-icon" />
               ) : (
                 <ExternalLink size={15} strokeWidth={2} />
               )}
@@ -442,7 +477,7 @@ export function StreamingLoginModal({
           <div className="streaming-qr-body">
             <div className="streaming-qr-frame">
               {qrStatus === 'loading' ? (
-                <Loader2 size={30} className="spin" />
+                <Loader2 size={30} className="spin-icon" />
               ) : qrSrc ? (
                 <img
                   src={qrSrc}

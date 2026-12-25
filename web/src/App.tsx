@@ -8,9 +8,12 @@ import {
   type StreamingPlatform,
   type Track,
 } from './api/client';
-import { LiquidGlassFilters } from './components/LiquidGlass';
+import { AddToPlaylistModal } from './components/AddToPlaylistModal';
+import { AudioInspectorModal } from './components/AudioInspectorModal';
 import { PlayBar } from './components/PlayBar';
 import { PlaybackErrorBanner } from './components/PlaybackErrorBanner';
+import { QueueDrawer } from './components/QueueDrawer';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { Sidebar } from './components/Sidebar';
 import { StreamingLoginModal } from './components/StreamingLoginModal';
 import { ToastStack } from './components/ToastStack';
@@ -25,6 +28,7 @@ import { DiscoverView } from './views/DiscoverView';
 import { DownloadView } from './views/DownloadView';
 import { LocalLibraryView } from './views/LocalLibraryView';
 import { PlayDetailView } from './views/PlayDetailView';
+import { PlaylistsView } from './views/PlaylistsView';
 import { RankingsView } from './views/RankingsView';
 import { SavedView } from './views/SavedView';
 import { SearchView } from './views/SearchView';
@@ -47,6 +51,10 @@ function AppInner() {
 
   // Official streaming account login modal (NetEase / QQ Music / YouTube Music)
   const [loginModalPlatform, setLoginModalPlatform] = useState<StreamingPlatform | null>(null);
+
+  // Workbench modals: Add to Playlist & Lossless Audio Codec Inspector
+  const [addToPlaylistTracks, setAddToPlaylistTracks] = useState<Track[] | null>(null);
+  const [inspectorTrack, setInspectorTrack] = useState<Track | null>(null);
 
   // Active streaming collection detail (playlist / chart) with FLIP return anchor
   const [activeCollection, setActiveCollection] = useState<{
@@ -85,7 +93,7 @@ function AppInner() {
     [],
   );
 
-  // Parabolic iOS overscroll damping on the main content scroll container
+  // Neutralized overscroll refs for native macOS smooth scrolling
   const { containerRef: scrollContainerRef, contentRef: scrollContentRef } = useOverScroll(
     !store.settings.reduceMotion,
   );
@@ -107,6 +115,16 @@ function AppInner() {
     return searchPlatform;
   }, [hasEnabledSearchPlugin, isStreamingMode, searchPlatform]);
 
+  const {
+    tab,
+    setTab,
+    switchAppMode,
+    pushToast,
+    refreshStreamingAccounts,
+    refreshSearchHistory,
+    t,
+  } = store;
+
   const runSearch = useCallback(
     async (queryOverride?: string, platformOverride?: Platform | 'all') => {
       const q = (queryOverride ?? searchQuery).trim();
@@ -121,6 +139,7 @@ function AppInner() {
         const res = await api.search(q, plat, 1, 25, store.settings.appMode);
         if (seq !== searchSeqRef.current) return;
         setSearchResults(res.tracks);
+        void refreshSearchHistory();
       } catch (err) {
         if (seq !== searchSeqRef.current) return;
         setSearchResults([]);
@@ -131,10 +150,8 @@ function AppInner() {
         }
       }
     },
-    [searchQuery, effectiveSearchPlatform, store.settings.appMode],
+    [searchQuery, effectiveSearchPlatform, store.settings.appMode, refreshSearchHistory],
   );
-
-  const { tab, setTab, switchAppMode, pushToast, refreshStreamingAccounts, t } = store;
 
   const handleSwitchMode = useCallback(
     async (nextMode: AppMode) => {
@@ -175,10 +192,17 @@ function AppInner() {
 
   const handleSelectTab = useCallback(
     (next: typeof tab) => {
+      if (next === 'search' && tab === 'search' && !activeCollection && hasSearched) {
+        setHasSearched(false);
+        setSearchQuery('');
+        setSearchResults([]);
+        setSearchError(null);
+        return;
+      }
       setActiveCollection(null);
       setTab(next);
     },
-    [setTab],
+    [tab, activeCollection, hasSearched, setTab],
   );
 
   const handleOpenCollection = useCallback(
@@ -249,6 +273,14 @@ function AppInner() {
     [store.streamingAccounts],
   );
 
+  const streamingAccountsSig = useMemo(
+    () =>
+      store.streamingAccounts
+        .map((a) => `${a.platform}:${a.loggedIn ? a.updatedAt : 0}`)
+        .join('|'),
+    [store.streamingAccounts],
+  );
+
   const handlePrev = useCallback(() => {
     audioReactiveEngine.resumeIfSuspended();
     void api.playerCommand('prev').catch(() => {});
@@ -264,12 +296,17 @@ function AppInner() {
     void api.playerCommand('retry').catch(() => {});
   }, []);
 
+  const handleOpenAddToPlaylist = useCallback((tracksToAdd: Track[]) => {
+    if (tracksToAdd.length > 0) {
+      setAddToPlaylistTracks(tracksToAdd);
+    }
+  }, []);
+
   const currentTrackId = store.player.track?.id ?? null;
   const currentTrackSaved = currentTrackId ? store.savedIds.has(currentTrackId) : false;
 
   return (
     <div ref={stageBackdropRef} className="app-recede-stage">
-      <LiquidGlassFilters />
       <div ref={appShellRef} className="app-shell">
         <Sidebar
           mode={store.settings.appMode}
@@ -278,6 +315,7 @@ function AppInner() {
           onSwitchMode={(m) => void handleSwitchMode(m)}
           activeDownloads={activeDownloads}
           savedCount={store.saved.length}
+          playlistCount={store.playlists.length}
           localCount={store.localTracks.length}
           connectedAccounts={connectedAccounts}
           liquidGlassEnabled={store.settings.liquidGlassEnabled}
@@ -290,28 +328,38 @@ function AppInner() {
             sources={store.sources}
             connectedAccounts={connectedAccounts}
             appearance={store.settings.appearance}
+            queueCount={store.queue.length}
+            queueOpen={store.queueOpen}
+            sleepTimerMode={store.sleepTimerMode}
+            sleepTimerRemainingSecs={store.sleepTimerRemainingSecs}
             onResync={() => void store.resyncSources()}
             onOpenLibrary={() => handleSelectTab('library')}
             onToggleTheme={store.cycleTheme}
+            onToggleQueue={() => store.setQueueOpen((v) => !v)}
+            onCancelSleepTimer={() => store.setSleepTimer('off')}
+            onOpenShortcuts={() => store.setShortcutsOpen(true)}
             t={store.t}
           />
 
+          {store.player.status === 'failed' && store.player.failure && !store.detailOpen && (
+            <div className="stage-banner-slot">
+              <PlaybackErrorBanner
+                mode={store.settings.appMode}
+                failure={store.player.failure}
+                track={store.player.track}
+                language={store.settings.language}
+                streamingAccounts={store.streamingAccounts}
+                onRetry={handleRetry}
+                onResync={() => void store.resyncSources()}
+                onDownload={(tr) => void store.enqueueDownloads([tr])}
+                onOpenLogin={handleOpenLogin}
+                t={store.t}
+              />
+            </div>
+          )}
+
           <main ref={scrollContainerRef} className="stage-scroll">
             <div ref={scrollContentRef} className="stage-inner">
-              {store.player.status === 'failed' && store.player.failure && !store.detailOpen && (
-                <PlaybackErrorBanner
-                  mode={store.settings.appMode}
-                  failure={store.player.failure}
-                  track={store.player.track}
-                  language={store.settings.language}
-                  onRetry={handleRetry}
-                  onResync={() => void store.resyncSources()}
-                  onDownload={(tr) => void store.enqueueDownloads([tr])}
-                  onOpenLogin={handleOpenLogin}
-                  t={store.t}
-                />
-              )}
-
               {activeCollection ? (
                 <CollectionDetailView
                   mode={store.settings.appMode}
@@ -322,6 +370,10 @@ function AppInner() {
                   liquidGlassEnabled={store.settings.liquidGlassEnabled}
                   onBack={handleCloseCollection}
                   onPlay={(track, queue) => void store.playTrack(track, queue)}
+                  onShufflePlay={(tracks) => void store.shufflePlayTracks(tracks)}
+                  onPlayNext={(track) => void store.enqueueNext(track)}
+                  onAddToQueue={(track) => void store.appendToQueue(track)}
+                  onAddToPlaylist={handleOpenAddToPlaylist}
                   onDownload={(tracks) => void store.enqueueDownloads(tracks)}
                   onToggleSave={(track) => void store.toggleSaveTrack(track)}
                   t={store.t}
@@ -338,6 +390,9 @@ function AppInner() {
                       onLogout={store.logoutStreamingAccount}
                       onOpenCollection={handleOpenCollection}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onPlayNext={(track) => void store.enqueueNext(track)}
+                      onAddToQueue={(track) => void store.appendToQueue(track)}
+                      onAddToPlaylist={handleOpenAddToPlaylist}
                       onToggleSave={(track) => void store.toggleSaveTrack(track)}
                       t={store.t}
                     />
@@ -346,6 +401,7 @@ function AppInner() {
                   {store.tab === 'discover' && (
                     <DiscoverView
                       language={store.settings.language}
+                      accountsSig={streamingAccountsSig}
                       liquidGlassEnabled={store.settings.liquidGlassEnabled}
                       onOpenCollection={handleOpenCollection}
                       t={store.t}
@@ -354,6 +410,7 @@ function AppInner() {
 
                   {store.tab === 'rankings' && (
                     <RankingsView
+                      accountsSig={streamingAccountsSig}
                       liquidGlassEnabled={store.settings.liquidGlassEnabled}
                       onOpenCollection={handleOpenCollection}
                       t={store.t}
@@ -369,6 +426,11 @@ function AppInner() {
                       liquidGlassEnabled={store.settings.liquidGlassEnabled}
                       onRefresh={(force) => void store.refreshLocalTracks(force)}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onShufflePlay={(tracks) => void store.shufflePlayTracks(tracks)}
+                      onPlayNext={(track) => void store.enqueueNext(track)}
+                      onAddToQueue={(track) => void store.appendToQueue(track)}
+                      onAddToPlaylist={handleOpenAddToPlaylist}
+                      onInspectAudio={(track) => setInspectorTrack(track)}
                       onToggleSave={(track) => void store.toggleSaveTrack(track)}
                       onGoSearch={() => handleSelectTab('search')}
                       t={store.t}
@@ -387,11 +449,20 @@ function AppInner() {
                       savedIds={store.savedIds}
                       hasPlugins={hasEnabledSearchPlugin}
                       isStreamingMode={isStreamingMode}
+                      searchHistory={store.searchHistory}
+                      history={store.history}
                       inputRef={searchInputRef}
                       onQueryChange={setSearchQuery}
                       onPlatformChange={setSearchPlatform}
                       onSearch={(q, p) => void runSearch(q, p)}
+                      onRemoveSearchHistory={(q) => void store.removeSearchQuery(q)}
+                      onClearSearchHistory={() => void store.clearSearchHistory()}
+                      onClearHistory={() => void store.clearHistory()}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onPlayNext={(track) => void store.enqueueNext(track)}
+                      onAddToQueue={(track) => void store.appendToQueue(track)}
+                      onBatchQueue={(tracks) => void store.appendToQueue(tracks)}
+                      onAddToPlaylist={handleOpenAddToPlaylist}
                       onDownload={(track) => void store.enqueueDownloads([track])}
                       onDownloadBatch={(tracks) => void store.enqueueDownloads(tracks)}
                       onToggleSave={(track) => void store.toggleSaveTrack(track)}
@@ -402,6 +473,11 @@ function AppInner() {
                   {store.tab === 'downloads' && (
                     <DownloadView
                       downloads={store.downloads}
+                      onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onPlayNext={(track) => void store.enqueueNext(track)}
+                      onAddToQueue={(track) => void store.appendToQueue(track)}
+                      onAddToPlaylist={handleOpenAddToPlaylist}
+                      onNotifyError={(msg) => store.pushToast(msg, 'error')}
                       onGoSearch={() => handleSelectTab('search')}
                       t={store.t}
                     />
@@ -413,9 +489,38 @@ function AppInner() {
                       saved={store.saved}
                       currentTrackId={currentTrackId}
                       onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onShufflePlay={(tracks) => void store.shufflePlayTracks(tracks)}
+                      onPlayNext={(track) => void store.enqueueNext(track)}
+                      onAddToQueue={(track) => void store.appendToQueue(track)}
+                      onAddToPlaylist={handleOpenAddToPlaylist}
                       onDownload={(track) => void store.enqueueDownloads([track])}
                       onDownloadAll={(tracks) => void store.enqueueDownloads(tracks)}
                       onUnsave={(track) => void store.toggleSaveTrack(track)}
+                      onGoSearch={() => handleSelectTab('search')}
+                      t={store.t}
+                    />
+                  )}
+
+                  {store.tab === 'playlists' && (
+                    <PlaylistsView
+                      mode={store.settings.appMode}
+                      playlists={store.playlists}
+                      currentTrackId={currentTrackId}
+                      savedIds={store.savedIds}
+                      liquidGlassEnabled={store.settings.liquidGlassEnabled}
+                      onCreatePlaylist={(name) => store.createPlaylist(name)}
+                      onRenamePlaylist={store.renamePlaylist}
+                      onDeletePlaylist={store.deletePlaylist}
+                      onReorderTrack={store.reorderPlaylistTrack}
+                      onRemoveTrack={store.removePlaylistTrack}
+                      onExportPlaylist={store.exportPlaylist}
+                      onImportPlaylist={store.importPlaylist}
+                      onPlay={(track, queue) => void store.playTrack(track, queue)}
+                      onShufflePlay={(tracks) => void store.shufflePlayTracks(tracks)}
+                      onPlayNext={(track) => void store.enqueueNext(track)}
+                      onAddToQueue={(tracks) => void store.appendToQueue(tracks)}
+                      onDownload={(tracks) => void store.enqueueDownloads(tracks)}
+                      onToggleSave={(track) => void store.toggleSaveTrack(track)}
                       onGoSearch={() => handleSelectTab('search')}
                       t={store.t}
                     />
@@ -445,6 +550,7 @@ function AppInner() {
                       onTogglePlugin={store.togglePlugin}
                       onUninstallPlugin={store.uninstallPlugin}
                       onSetPluginCredential={store.setPluginCredential}
+                      onNotifyInfo={(msg) => store.pushToast(msg, 'info')}
                       onNotifyError={(msg) => store.pushToast(msg, 'error')}
                       t={store.t}
                     />
@@ -457,6 +563,10 @@ function AppInner() {
           <PlayBar
             mode={store.settings.appMode}
             player={store.player}
+            buffering={store.buffering}
+            queue={store.queue}
+            queueCount={store.queue.length}
+            queueOpen={store.queueOpen}
             progress={store.localProgress}
             duration={store.localDuration}
             isSaved={currentTrackSaved}
@@ -465,10 +575,16 @@ function AppInner() {
             liquidGlassEnabled={store.settings.liquidGlassEnabled}
             reduceMotion={store.settings.reduceMotion}
             onTogglePlay={() => void store.togglePlayPause()}
+            onRetry={handleRetry}
             onPrev={handlePrev}
             onNext={handleNext}
             onSeek={(secs) => void store.seekTo(secs)}
+            onScrubbingChange={store.setScrubbing}
             onVolume={(vol) => void store.setVolume(vol)}
+            onToggleMute={() => void store.toggleMute()}
+            onChangePlayMode={(m) => void store.setPlayMode(m)}
+            onToggleQueue={() => store.setQueueOpen((v) => !v)}
+            onAddToPlaylist={(track) => handleOpenAddToPlaylist([track])}
             onChangePlayQuality={(q) => void store.changePlayQuality(q)}
             onChangeDownloadQuality={(q) => void store.changeDownloadQuality(q)}
             onToggleSave={(track) => void store.toggleSaveTrack(track)}
@@ -479,6 +595,69 @@ function AppInner() {
         </div>
         <div ref={shellScrimRef} className="app-shell-recede-scrim" aria-hidden="true" />
       </div>
+
+      {store.detailOpen && store.player.track && (
+        <PlayDetailView
+          mode={store.settings.appMode}
+          player={store.player}
+          buffering={store.buffering}
+          queue={store.queue}
+          queueCount={store.queue.length}
+          queueOpen={store.queueOpen}
+          streamingAccounts={store.streamingAccounts}
+          progress={store.localProgress}
+          duration={store.localDuration}
+          isSaved={currentTrackSaved}
+          language={store.settings.language}
+          playQuality={store.settings.playQuality}
+          downloadQuality={store.settings.downloadQuality}
+          flowingLightEnabled={store.settings.flowingLightEnabled}
+          reduceMotion={store.settings.reduceMotion}
+          transitionMs={store.settings.playerTransitionMs}
+          playbackRate={store.playbackRate}
+          sleepTimerMode={store.sleepTimerMode}
+          sleepTimerRemainingSecs={store.sleepTimerRemainingSecs}
+          onTransitionProgress={handleDetailTransitionProgress}
+          onClose={() => store.setDetailOpen(false)}
+          onTogglePlay={() => void store.togglePlayPause()}
+          onPrev={handlePrev}
+          onNext={handleNext}
+          onSeek={(secs) => void store.seekTo(secs)}
+          onScrubbingChange={store.setScrubbing}
+          onVolume={(vol) => void store.setVolume(vol)}
+          onChangePlayMode={(m) => void store.setPlayMode(m)}
+          onToggleQueue={() => store.setQueueOpen((v) => !v)}
+          onAddToPlaylist={(track) => handleOpenAddToPlaylist([track])}
+          onCyclePlaybackRate={store.cyclePlaybackRate}
+          onChangeSleepTimer={store.setSleepTimer}
+          onChangePlayQuality={(q) => void store.changePlayQuality(q)}
+          onChangeDownloadQuality={(q) => void store.changeDownloadQuality(q)}
+          onToggleSave={(track) => void store.toggleSaveTrack(track)}
+          onDownload={(track) => void store.enqueueDownloads([track])}
+          onRetry={handleRetry}
+          onResync={() => void store.resyncSources()}
+          onOpenLogin={handleOpenLogin}
+          onNotifyInfo={(msg) => store.pushToast(msg, 'info')}
+          t={store.t}
+        />
+      )}
+
+      <QueueDrawer
+        open={store.queueOpen}
+        tracks={store.queue}
+        queueIndex={store.queueIndex}
+        currentTrack={store.player.track}
+        isPlaying={store.player.status === 'playing'}
+        liquidGlassEnabled={store.settings.liquidGlassEnabled}
+        reduceMotion={store.settings.reduceMotion}
+        onClose={() => store.setQueueOpen(false)}
+        onJump={(idx) => void store.jumpToQueueIndex(idx)}
+        onReorder={(fromIdx, toIdx) => void store.reorderQueue(fromIdx, toIdx)}
+        onRemove={(idx) => void store.removeQueueItem(idx)}
+        onClear={() => void store.clearQueue()}
+        onSaveAsPlaylist={(name, tracksToSave) => store.saveQueueAsPlaylist(name, tracksToSave)}
+        t={store.t}
+      />
 
       {loginModalPlatform && (
         <StreamingLoginModal
@@ -491,33 +670,35 @@ function AppInner() {
         />
       )}
 
-      {store.detailOpen && store.player.track && (
-        <PlayDetailView
-          mode={store.settings.appMode}
-          player={store.player}
-          progress={store.localProgress}
-          duration={store.localDuration}
-          isSaved={currentTrackSaved}
-          language={store.settings.language}
-          playQuality={store.settings.playQuality}
-          downloadQuality={store.settings.downloadQuality}
-          flowingLightEnabled={store.settings.flowingLightEnabled}
-          reduceMotion={store.settings.reduceMotion}
-          transitionMs={store.settings.playerTransitionMs}
-          onTransitionProgress={handleDetailTransitionProgress}
-          onClose={() => store.setDetailOpen(false)}
-          onTogglePlay={() => void store.togglePlayPause()}
-          onPrev={handlePrev}
-          onNext={handleNext}
-          onSeek={(secs) => void store.seekTo(secs)}
-          onVolume={(vol) => void store.setVolume(vol)}
-          onChangePlayQuality={(q) => void store.changePlayQuality(q)}
-          onChangeDownloadQuality={(q) => void store.changeDownloadQuality(q)}
-          onToggleSave={(track) => void store.toggleSaveTrack(track)}
-          onDownload={(track) => void store.enqueueDownloads([track])}
-          onRetry={handleRetry}
-          onResync={() => void store.resyncSources()}
-          onOpenLogin={handleOpenLogin}
+      {addToPlaylistTracks && addToPlaylistTracks.length > 0 && (
+        <AddToPlaylistModal
+          tracks={addToPlaylistTracks}
+          playlists={store.playlists}
+          liquidGlassEnabled={store.settings.liquidGlassEnabled}
+          onClose={() => setAddToPlaylistTracks(null)}
+          onAddToExisting={async (playlistId, trs) => {
+            await store.addTracksToPlaylist(playlistId, trs);
+          }}
+          onCreateAndAdd={async (name, trs) => {
+            await store.createPlaylist(name, trs);
+          }}
+          t={store.t}
+        />
+      )}
+
+      {inspectorTrack && (
+        <AudioInspectorModal
+          track={inspectorTrack}
+          liquidGlassEnabled={store.settings.liquidGlassEnabled}
+          onClose={() => setInspectorTrack(null)}
+          t={store.t}
+        />
+      )}
+
+      {store.shortcutsOpen && (
+        <ShortcutsModal
+          liquidGlassEnabled={store.settings.liquidGlassEnabled}
+          onClose={() => store.setShortcutsOpen(false)}
           t={store.t}
         />
       )}

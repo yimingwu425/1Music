@@ -1,39 +1,5 @@
 import { useCallback, useRef, type HTMLAttributes, type PointerEvent, type ReactNode } from 'react';
 
-/**
- * Global SVG displacement filter that gives Liquid Glass surfaces a subtle
- * optical lens refraction sheen in WKWebView / Chromium without breaking text legibility.
- */
-export function LiquidGlassFilters() {
-  return (
-    <svg
-      aria-hidden="true"
-      width="0"
-      height="0"
-      style={{ position: 'absolute', width: 0, height: 0, pointerEvents: 'none' }}
-    >
-      <defs>
-        <filter id="melox-liquid-lens" x="-10%" y="-10%" width="120%" height="120%">
-          <feTurbulence
-            type="fractalNoise"
-            baseFrequency="0.012 0.022"
-            numOctaves={2}
-            seed={7}
-            result="noise"
-          />
-          <feDisplacementMap
-            in="SourceGraphic"
-            in2="noise"
-            scale={3.2}
-            xChannelSelector="R"
-            yChannelSelector="G"
-          />
-        </filter>
-      </defs>
-    </svg>
-  );
-}
-
 interface LiquidGlassSurfaceProps extends HTMLAttributes<HTMLDivElement> {
   enabled?: boolean;
   interactive?: boolean;

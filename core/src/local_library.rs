@@ -1,5 +1,6 @@
 use crate::models::{
-    format_play_time, format_size, LyricBundle, Platform, Quality, QualityInfo, Track,
+    format_play_time, format_size, LocalAudioInspection, LyricBundle, Platform, Quality,
+    QualityInfo, Track,
 };
 use crate::storage::Storage;
 use crate::sync_util::RwLockExt;
@@ -16,7 +17,7 @@ use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "m4a", "wav", "ogg", "aac", "opus"];
-const MAX_SCAN_DEPTH: usize = 3;
+const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SCAN_FILES: usize = 2000;
 
 #[derive(Debug, Clone)]
@@ -45,8 +46,16 @@ impl LocalLibrary {
         })
     }
 
+    pub fn invalidate(&self) {
+        let mut guard = self.index.write_or_recover();
+        guard.entries.clear();
+        guard.ordered_ids.clear();
+    }
+
     pub fn scan(&self) -> Vec<Track> {
-        let dir = PathBuf::from(self.storage.get_settings().download_dir);
+        let dir = PathBuf::from(crate::storage::expand_tilde(
+            &self.storage.get_settings().download_dir,
+        ));
         let mut files = Vec::new();
         collect_audio_files(&dir, 0, &mut files);
         files.sort_by(|a, b| {
@@ -127,6 +136,101 @@ impl LocalLibrary {
             .map(|m| m.as_str().to_string())
             .unwrap_or_else(|| "image/jpeg".to_string());
         Some((pic.data().to_vec(), mime))
+    }
+
+    pub fn inspect_audio(&self, id: &str) -> Option<LocalAudioInspection> {
+        let path = self.get_path(id)?;
+        let track = self
+            .index
+            .read_or_recover()
+            .entries
+            .get(id)
+            .map(|e| e.track.clone());
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("audio")
+            .to_ascii_uppercase();
+        let file_size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+        let mut format = ext;
+        let mut duration_secs = track.as_ref().map(|t| t.duration_secs).unwrap_or(0.0);
+        let mut sample_rate_hz = None;
+        let mut bit_depth = None;
+        let mut channels = None;
+        let mut overall_bitrate_kbps = None;
+        let mut audio_bitrate_kbps = None;
+        let mut has_cover = false;
+        let mut cover_mime = None;
+        let mut lyric_lines = 0usize;
+        let mut title = track.as_ref().map(|t| t.name.clone()).unwrap_or_default();
+        let mut artist = track.as_ref().map(|t| t.singer.clone()).unwrap_or_default();
+        let mut album = track
+            .as_ref()
+            .map(|t| t.album_name.clone())
+            .unwrap_or_default();
+
+        if let Ok(probe) = Probe::open(&path) {
+            if let Some(ft) = probe.file_type() {
+                format = format!("{ft:?}").to_ascii_uppercase();
+            }
+            if let Ok(tagged) = probe.read() {
+                let props = tagged.properties();
+                let dur = props.duration().as_secs_f64();
+                if dur > 0.0 {
+                    duration_secs = dur;
+                }
+                sample_rate_hz = props.sample_rate();
+                bit_depth = props.bit_depth();
+                channels = props.channels();
+                overall_bitrate_kbps = props.overall_bitrate();
+                audio_bitrate_kbps = props.audio_bitrate();
+
+                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                    if let Some(t) = tag.title().filter(|s| !s.trim().is_empty()) {
+                        title = t.into_owned();
+                    }
+                    if let Some(a) = tag.artist().filter(|s| !s.trim().is_empty()) {
+                        artist = a.into_owned();
+                    }
+                    if let Some(al) = tag.album().filter(|s| !s.trim().is_empty()) {
+                        album = al.into_owned();
+                    }
+                    if let Some(pic) = tag.pictures().first() {
+                        has_cover = true;
+                        cover_mime = pic.mime_type().map(|m| m.as_str().to_string());
+                    }
+                    if let Some(lrc) = tag.get_string(&ItemKey::Lyrics) {
+                        lyric_lines = lrc.lines().map(str::trim).filter(|l| !l.is_empty()).count();
+                    }
+                }
+            }
+        }
+
+        Some(LocalAudioInspection {
+            id: id.to_string(),
+            file_name,
+            format,
+            file_size_bytes,
+            duration_secs,
+            sample_rate_hz,
+            bit_depth,
+            channels,
+            overall_bitrate_kbps,
+            audio_bitrate_kbps,
+            has_cover,
+            cover_mime,
+            has_embedded_lyrics: lyric_lines > 0,
+            lyric_lines,
+            title,
+            artist,
+            album,
+        })
     }
 }
 
@@ -281,7 +385,8 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
     {
         "flac" => "audio/flac",
         "mp3" => "audio/mpeg",
-        "m4a" | "aac" => "audio/mp4",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
         "wav" => "audio/wav",
         "ogg" | "opus" => "audio/ogg",
         _ => "application/octet-stream",
@@ -290,6 +395,15 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
 
 /// Serve a local audio file with full HTTP byte-range support (for seeking in WKWebView/HTMLAudio).
 pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Response {
+    serve_local_audio_file_with_method(path, &axum::http::Method::GET, req_headers).await
+}
+
+/// Serve a local audio file for GET or HEAD without reading body bytes on HEAD.
+pub async fn serve_local_audio_file_with_method(
+    path: &Path,
+    method: &axum::http::Method,
+    req_headers: &HeaderMap,
+) -> Response {
     let Ok(mut file) = tokio::fs::File::open(path).await else {
         return (StatusCode::NOT_FOUND, "local audio file not found").into_response();
     };
@@ -298,6 +412,7 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
     };
     let total_len = meta.len();
     let content_type = content_type_for_path(path);
+    let is_head = *method == axum::http::Method::HEAD;
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -311,17 +426,20 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
             return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
         };
         let chunk_len = end - start + 1;
-        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
-                headers.insert(header::CONTENT_RANGE, hv);
-            }
-            return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
-        }
         if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
             headers.insert(header::CONTENT_RANGE, hv);
         }
         if let Ok(hv) = HeaderValue::from_str(&chunk_len.to_string()) {
             headers.insert(header::CONTENT_LENGTH, hv);
+        }
+        if is_head {
+            return (StatusCode::PARTIAL_CONTENT, headers, Body::empty()).into_response();
+        }
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                headers.insert(header::CONTENT_RANGE, hv);
+            }
+            return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
         }
         let limited = file.take(chunk_len);
         let stream = futures_util::stream::unfold(limited, |mut f| async move {
@@ -343,6 +461,13 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
             .into_response();
     }
 
+    if let Ok(hv) = HeaderValue::from_str(&total_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, hv);
+    }
+    if is_head {
+        return (StatusCode::OK, headers, Body::empty()).into_response();
+    }
+
     let stream = futures_util::stream::unfold(file, |mut f| async move {
         let mut buf = vec![0u8; 64 * 1024];
         match f.read(&mut buf).await {
@@ -354,9 +479,6 @@ pub async fn serve_local_audio_file(path: &Path, req_headers: &HeaderMap) -> Res
             Err(e) => Some((Err(e), f)),
         }
     });
-    if let Ok(hv) = HeaderValue::from_str(&total_len.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, hv);
-    }
     (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
 }
 

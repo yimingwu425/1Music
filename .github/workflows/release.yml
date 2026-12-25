@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional version label for DMG naming (e.g. v0.5.0)'
+        description: 'Optional version label for DMG naming (e.g. v0.5.1)'
         required: false
         default: ''
 
@@ -204,6 +204,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download macOS Universal DMG artifact
         uses: actions/download-artifact@v4
@@ -218,29 +220,37 @@ jobs:
           sha256sum *.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-dist/*.dmg
+
       - name: Prepare bilingual release notes
         run: |
           cat > release-notes.md <<'EOF'
-          ## 1Music v0.5.0 — macOS Universal Binary & Native Google Sign-In for YouTube Music
+          ## 1Music v0.6.0 — Curation Workbench, Persistent Session & Interactive Queue Evolution
 
-          全面升级为 **macOS Universal 通用安装包**（Apple Silicon M1–M4 + Intel 一包通吃），并彻底移除繁琐的手动 Cookie 导入，支持 **YouTube Music 原生唤起 Google 登录窗口** 与 **网易云 / QQ 音乐纯扫码登录**。
+          在 `v0.5.1` 播放与冷启动可靠性大修基础上，全面融合交互式待播队列抽屉（Up Next Queue Drawer）、独立随机/循环播放控制，并新增**本地跨平台歌单（Playlists & M3U8/JSON 导入导出）**、**播放会话与队列持久化恢复**、**最近播放与真实搜索历史**、**睡眠定时（Sleep Timer）**、**歌词时间轴微调与罗马音/双语切换**、**本地无损音频编码检测器（Audio Tag & Codec Inspector）**、**全局工作台快捷键面板**及 **Open API 实时同步歌词广播**。
 
-          > Now shipped as a single **macOS Universal Binary DMG** (`arm64` + `x86_64`) with native **Sign in with Google** window for YouTube Music and clean QR-only login for NetEase Cloud Music & QQ Music — zero manual cookie pasting.
+          > Builds upon the v0.5.1 playback reliability & startup hardening overhaul with an interactive slide-over Up Next Queue Drawer, dedicated Shuffle/Repeat controls, native Local Playlists (with M3U8/JSON import & export), persistent playback session & queue restoration, Listening History & Recent Searches, Sleep Timer with smooth fade-out, Lyric Offset & Romanization/Translation controls, Local Lossless Audio Codec Inspector, Global Keyboard Shortcuts, and live synced lyric broadcasting on the Local Open API.
 
-          ### v0.5.0 核心升级 / Highlights
-          - **macOS Universal 通用版本（不分 Intel / Apple Silicon）**:
-            - `1Music.app` 主壳与内嵌 `1music-core` 核心均以 `lipo` 合并为原生 `arm64 + x86_64` Universal 通用二进制，所有 Mac 只需下载同一个 `1Music-*-macOS-universal.dmg`，体积仍严格控制在 **25 MB 以内**。
-          - **全新登录体验（全面去除 Cookie 手动登录）**:
-            - **YouTube Music (`ytm`)**：点击「使用 Google 账号登录」直接唤起原生安全隔离的 Google 登录窗口，登录后自动捕获会话并同步「我喜欢的音乐」与个人歌单。
-            - **网易云音乐 (`wy`)**：采用桌面端 EAPI 加密协议（`type=3`）纯二维码扫码登录。
-            - **QQ 音乐 (`tx`)**：支持 QQ 扫码 / 微信扫码一键切换登录。
-          - **双模式架构 / Dual Modes**:
-            - **本地模式（第三方音源 & 本地无损曲库）**：LX Music 脚本、Meting/CHKSZ/UNM HTTP 解析器、`.melox-plugin` 隔离沙箱插件 + 本地无损下载与离线曲库。
-            - **流媒体模式（官方账号直连）**：网易云音乐 / QQ 音乐 / YouTube Music 官方直连播放、歌单同步、每日推荐与官方榜单。
+          ### 核心升级 / Highlights
+          - **播放与音频代理核心可靠性 / Playback & Stream Proxy (`v0.5.1` Base)**:
+            - 专用无总超时 `stream_client`、首块音频魔数嗅探改写 `audio/*`、放行 Clash/Surge Fake-IP 与 Tailscale/CGNAT、非阻塞异步加载 QuickJS 沙箱（二次冷启 `< 0.1s`）、三平台官方直连签名与会话加固。
+          - **交互式待播队列抽屉与会话持久化 / Interactive Up Next Queue & Session Persistence**:
+            - 侧滑式液态玻璃队列抽屉（支持拖拽与键盘排序、「下一首播放 / 加入队列」、一键将当前队列存为歌单），重启自动恢复上次曲目进度、音量、循环模式与完整待播队列。
+          - **原生跨平台歌单与最近播放 / Native Playlists & Listening History**:
+            - 支持创建、重命名、拖拽排序个人歌单，一键无损批量下载整张歌单，导入/导出 `.m3u8` 与 `.1music.json`；检索焦点舞台原生整合最近搜索与最近播放记录。
+          - **Apple Music 歌词舞台与本地无损工作台增强 / Lyrics Stage & Local Audiophile Workbench**:
+            - 新增睡眠定时器（15/30/45/60 分钟及播完本曲暂停）、歌词时间轴 `±0.5s` 微调、双语/罗马音切换与 `.lrc` 导出；本地曲库支持按曲目/歌手/专辑浏览与 `lofty` 原生采样率/位深/码率检测；本机 Open API (`127.0.0.1:23330`) 实时推送同步歌词行。
 
           ### 下载说明 / Downloads
           - **macOS Universal (Apple Silicon M1–M4 & Intel)**: `1Music-*-macOS-universal.dmg`
           - **Checksums**: `SHA256SUMS.txt`
+          - **Build Provenance Attestation / 构建溯源验证**: 可使用 [GitHub CLI (`gh`)](https://cli.github.com/) 验证安装包确由官方 GitHub Actions 工作流构建：
+            ```sh
+            gh attestation verify 1Music-*-macOS-universal.dmg --repo yimingwu425/1Music
+            ```
 
           ### 安装提示 / First Launch on macOS
           当前安装包已完成 ad-hoc 深度签名（`codesign --verify --deep --strict`），尚未经过 Apple Developer ID 公证。首次打开如提示「无法验证开发者」，请在核对 `SHA256SUMS.txt` 后于「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行：

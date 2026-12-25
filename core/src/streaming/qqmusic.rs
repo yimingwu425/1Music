@@ -24,6 +24,8 @@ pub struct QqCredentials {
     pub music_key: String,
     pub raw_cookie: String,
     pub is_wechat: bool,
+    pub openid: String,
+    pub encrypt_uin: String,
 }
 
 impl std::fmt::Debug for QqCredentials {
@@ -33,6 +35,8 @@ impl std::fmt::Debug for QqCredentials {
             .field("music_key", &"[REDACTED]")
             .field("raw_cookie", &"[REDACTED]")
             .field("is_wechat", &self.is_wechat)
+            .field("has_openid", &(!self.openid.is_empty()))
+            .field("has_encrypt_uin", &(!self.encrypt_uin.is_empty()))
             .finish()
     }
 }
@@ -82,12 +86,55 @@ fn upgrade_https(url: &str) -> String {
     }
 }
 
+fn is_ip_host_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|host| {
+                let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+                trimmed.parse::<std::net::IpAddr>().is_ok()
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn upgrade_https_unless_ip(url: &str) -> String {
+    if !url.starts_with("http://") || is_ip_host_url(url) {
+        url.to_string()
+    } else {
+        upgrade_https(url)
+    }
+}
+
 fn strip_cookie_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
         trimmed[7..].trim()
     } else {
         trimmed
+    }
+}
+
+fn is_safe_cookie_value(val: &str) -> bool {
+    !val.is_empty() && !val.contains(';') && val.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+/// Strip leading `'o'`/`'O'` and leading `'0'`s from a QQ UIN, preserving `"0"` only if all zeros.
+pub fn normalize_uin(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_o = trimmed
+        .strip_prefix('o')
+        .or_else(|| trimmed.strip_prefix('O'))
+        .unwrap_or(trimmed);
+    let digits: String = without_o.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return String::new();
+    }
+    let stripped = digits.trim_start_matches('0');
+    if stripped.is_empty() {
+        "0".to_string()
+    } else {
+        stripped.to_string()
     }
 }
 
@@ -100,6 +147,13 @@ pub fn hash33(input: &str, seed: u32) -> u32 {
 }
 
 pub fn parse_qq_cookie(raw: &str) -> Result<QqCredentials, String> {
+    parse_qq_cookie_with_extra(raw, None)
+}
+
+pub fn parse_qq_cookie_with_extra(
+    raw: &str,
+    extra_json: Option<&str>,
+) -> Result<QqCredentials, String> {
     if raw.len() > 32 * 1024 {
         return Err("Cookie 长度超出限制 / Cookie exceeds 32 KiB limit".into());
     }
@@ -121,14 +175,34 @@ pub fn parse_qq_cookie(raw: &str) -> Result<QqCredentials, String> {
         }
     }
 
-    let raw_uin = map
-        .get("qqmusic_uin")
-        .or_else(|| map.get("uin"))
-        .or_else(|| map.get("wxuin"))
-        .or_else(|| map.get("p_uin"))
-        .cloned()
-        .unwrap_or_default();
-    let uin: String = raw_uin.chars().filter(|c| c.is_ascii_digit()).collect();
+    let extra: Value = extra_json
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| json!({}));
+    let extra_str = |k: &str| -> String {
+        extra
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let mut uin = String::new();
+    let mut saw_zero_uin = false;
+    for key in ["qqmusic_uin", "uin", "wxuin", "p_uin"] {
+        if let Some(val) = map.get(key) {
+            let normalized = normalize_uin(val);
+            if normalized == "0" {
+                saw_zero_uin = true;
+            } else if !normalized.is_empty() {
+                uin = normalized;
+                break;
+            }
+        }
+    }
+    if uin.is_empty() && saw_zero_uin {
+        uin = "0".to_string();
+    }
 
     let music_key = map
         .get("qm_keyst")
@@ -144,17 +218,59 @@ pub fn parse_qq_cookie(raw: &str) -> Result<QqCredentials, String> {
         );
     }
 
+    let extra_channel = extra_str("channel");
     let is_wechat = map.get("login_type").map(|s| s == "2").unwrap_or(false)
         || music_key.starts_with("W_X_")
-        || map.contains_key("wxuin");
+        || map.contains_key("wxuin")
+        || map.contains_key("wxopenid")
+        || extra_channel == "wx_qr"
+        || extra_channel == "wechat_qr";
 
-    map.entry("uin".into()).or_insert_with(|| uin.clone());
-    map.entry("qqmusic_uin".into())
-        .or_insert_with(|| uin.clone());
+    let openid = map
+        .get("openid")
+        .or_else(|| map.get("wxopenid"))
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| extra_str("openid"));
+    let unionid = map
+        .get("unionid")
+        .or_else(|| map.get("wxunionid"))
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| extra_str("unionid"));
+    let encrypt_uin = map
+        .get("encryptUin")
+        .or_else(|| map.get("euin"))
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| extra_str("encryptUin"));
+
+    map.insert("uin".into(), uin.clone());
+    map.insert("qqmusic_uin".into(), uin.clone());
     map.entry("qm_keyst".into())
         .or_insert_with(|| music_key.clone());
     map.entry("qqmusic_key".into())
         .or_insert_with(|| music_key.clone());
+    map.entry("login_type".into())
+        .or_insert_with(|| if is_wechat { "2" } else { "1" }.to_string());
+    if is_safe_cookie_value(&openid) {
+        map.entry("openid".into()).or_insert_with(|| openid.clone());
+        if is_wechat {
+            map.entry("wxopenid".into())
+                .or_insert_with(|| openid.clone());
+        }
+    }
+    if is_safe_cookie_value(&unionid) {
+        map.entry("unionid".into())
+            .or_insert_with(|| unionid.clone());
+    }
+    if is_safe_cookie_value(&encrypt_uin) {
+        map.entry("encryptUin".into())
+            .or_insert_with(|| encrypt_uin.clone());
+    }
+    if is_wechat {
+        map.entry("wxuin".into()).or_insert_with(|| uin.clone());
+    }
 
     let raw_cookie = map
         .into_iter()
@@ -171,6 +287,8 @@ pub fn parse_qq_cookie(raw: &str) -> Result<QqCredentials, String> {
         music_key,
         raw_cookie,
         is_wechat,
+        openid,
+        encrypt_uin,
     })
 }
 
@@ -377,7 +495,7 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
                 .ok_or_else(|| "QQ check_sig missing p_skey".to_string())?;
             let gtk = hash33(&p_skey, 5381);
             let auth_time = (now_millis() / 1000) * 1000;
-            let ui_hex = uuid::Uuid::new_v4().simple().to_string();
+            let ui_uuid = uuid::Uuid::new_v4().to_string();
 
             // Step 4: graph.qq.com/oauth2.0/authorize -> 302 Location with code
             let auth_resp = client
@@ -390,7 +508,7 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
                     ("client_id", "100497308".to_string()),
                     (
                         "redirect_uri",
-                        "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/"
+                        "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https%3A%2F%2Fy.qq.com%2F"
                             .to_string(),
                     ),
                     ("scope", "get_user_info,get_app_friends".to_string()),
@@ -402,19 +520,37 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
                     ("openapi", "1010_1030".to_string()),
                     ("g_tk", gtk.to_string()),
                     ("auth_time", auth_time.to_string()),
-                    ("ui", ui_hex),
+                    ("ui", ui_uuid),
                 ])
                 .send()
                 .await
                 .map_err(|e| format!("QQ OAuth authorize failed: {}", e.without_url()))?;
 
-            let location = auth_resp
+            let auth_status = auth_resp.status();
+            let location = match auth_resp
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "QQ OAuth authorize did not return redirect Location".to_string())?;
+                .map(str::to_string)
+            {
+                Some(loc) => loc,
+                None => {
+                    let snippet: String = auth_resp
+                        .text()
+                        .await
+                        .unwrap_or_default()
+                        .chars()
+                        .take(200)
+                        .collect();
+                    return Err(format!(
+                        "QQ OAuth authorize did not return redirect Location (HTTP {}, body: {})",
+                        auth_status.as_u16(),
+                        snippet.trim()
+                    ));
+                }
+            };
             let loc_url =
-                Url::parse(location).map_err(|e| format!("invalid QQ OAuth redirect URL: {e}"))?;
+                Url::parse(&location).map_err(|e| format!("invalid QQ OAuth redirect URL: {e}"))?;
             if loc_url.scheme() != "https" || loc_url.host_str() != Some("y.qq.com") {
                 return Err("QQ OAuth redirect host rejected".into());
             }
@@ -425,7 +561,7 @@ pub async fn poll_qq_qr(qrsig: &str) -> Result<QqQrPoll, String> {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "QQ OAuth redirect missing code".to_string())?;
 
-            // Step 5: Exchange code with QQ Music musicu.fcg
+            // Step 5: Exchange code with signed QQ Music musics.fcg
             exchange_qq_oauth_code(client, &oauth_code).await
         }
         _ => Ok(QqQrPoll::Waiting),
@@ -447,18 +583,9 @@ async fn exchange_qq_oauth_code(client: &Client, code: &str) -> Result<QqQrPoll,
             "param": { "code": code },
         }
     });
-    let resp = client
-        .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
-        .header("User-Agent", DESKTOP_UA)
-        .header("Referer", "https://y.qq.com/")
-        .json(&payload)
-        .send()
+    let val = signed_musicu_post(client, None, DESKTOP_UA, &payload)
         .await
-        .map_err(|e| format!("QQ Music token exchange failed: {}", e.without_url()))?;
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("QQ Music exchange JSON error: {}", e.without_url()))?;
+        .map_err(|e| format!("QQ Music token exchange failed: {e}"))?;
     let data = val
         .pointer("/req_0/data")
         .ok_or_else(|| "QQ Music exchange missing req_0.data".to_string())?;
@@ -516,7 +643,7 @@ pub async fn poll_wx_qr(
 
     let resp = match client
         .get(&url)
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
         .header("User-Agent", DESKTOP_UA)
         .header("Referer", "https://open.weixin.qq.com/")
         .send()
@@ -580,19 +707,9 @@ async fn exchange_wx_code(client: &Client, code: &str) -> Result<QqQrPoll, Strin
             }
         }
     });
-    let resp = client
-        .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
-        .timeout(Duration::from_secs(10))
-        .header("User-Agent", DESKTOP_UA)
-        .header("Referer", "https://y.qq.com/")
-        .json(&payload)
-        .send()
+    let val = signed_musicu_post(client, None, DESKTOP_UA, &payload)
         .await
-        .map_err(|e| format!("QQ Music WeChat login exchange failed: {}", e.without_url()))?;
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("QQ Music WeChat exchange JSON error: {}", e.without_url()))?;
+        .map_err(|e| format!("QQ Music WeChat login exchange failed: {e}"))?;
     let data = val
         .pointer("/req/data")
         .ok_or_else(|| "QQ Music WeChat exchange missing req.data".to_string())?;
@@ -610,9 +727,10 @@ fn build_authorized_from_login_data(data: &Value, channel: &str) -> Result<QqQrP
                 .map(|n| n.to_string())
         })
         .unwrap_or_default();
-    let uin: String = music_id.chars().filter(|c| c.is_ascii_digit()).collect();
+    let uin = normalize_uin(&music_id);
     let music_key = data
         .get("musickey")
+        .or_else(|| data.get("music_key"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
@@ -622,15 +740,62 @@ fn build_authorized_from_login_data(data: &Value, channel: &str) -> Result<QqQrP
         return Err("QQ Music login exchange did not return musicid/musickey".into());
     }
 
-    let login_type = if channel == "wx_qr" { "2" } else { "1" };
-    let cookie = format!(
-        "uin={uin}; qqmusic_uin={uin}; qm_keyst={music_key}; qqmusic_key={music_key}; login_type={login_type}"
-    );
+    let is_wechat = channel == "wx_qr";
+    let login_type = if is_wechat { "2" } else { "1" };
+    let openid = data
+        .get("openid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let unionid = data
+        .get("unionid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let encrypt_uin = data
+        .get("encryptUin")
+        .or_else(|| data.get("euin"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let mut cookie_map = BTreeMap::new();
+    cookie_map.insert("uin".to_string(), uin.clone());
+    cookie_map.insert("qqmusic_uin".to_string(), uin.clone());
+    cookie_map.insert("qm_keyst".to_string(), music_key.clone());
+    cookie_map.insert("qqmusic_key".to_string(), music_key);
+    cookie_map.insert("login_type".to_string(), login_type.to_string());
+    if is_safe_cookie_value(openid) {
+        cookie_map.insert("openid".to_string(), openid.to_string());
+        if is_wechat {
+            cookie_map.insert("wxopenid".to_string(), openid.to_string());
+        }
+    }
+    if is_safe_cookie_value(unionid) {
+        cookie_map.insert("unionid".to_string(), unionid.to_string());
+    }
+    if is_safe_cookie_value(encrypt_uin) {
+        cookie_map.insert("encryptUin".to_string(), encrypt_uin.to_string());
+    }
+    if is_wechat {
+        let wxuin = data
+            .get("wxuin")
+            .and_then(|v| {
+                v.as_str()
+                    .map(normalize_uin)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| uin.clone());
+        cookie_map.insert("wxuin".to_string(), wxuin);
+    }
+
+    let cookie = format_cookie_header(&cookie_map);
     let extra_json = json!({
         "channel": channel,
-        "openid": data.get("openid").and_then(|v| v.as_str()).unwrap_or(""),
-        "unionid": data.get("unionid").and_then(|v| v.as_str()).unwrap_or(""),
-        "encryptUin": data.get("encryptUin").and_then(|v| v.as_str()).unwrap_or(""),
+        "openid": openid,
+        "unionid": unionid,
+        "encryptUin": encrypt_uin,
         "expiredAt": data.get("expired_at").and_then(|v| v.as_i64()).unwrap_or(0),
     })
     .to_string();
@@ -687,59 +852,100 @@ pub async fn fetch_profile(client: &Client, creds: &QqCredentials) -> Result<QqP
     })
 }
 
-async fn musicu_post(
+async fn signed_musicu_post(
     client: &Client,
     creds_opt: Option<&QqCredentials>,
-    body: Value,
+    user_agent: &str,
+    body: &Value,
 ) -> Result<Value, String> {
+    let body_str =
+        serde_json::to_string(body).map_err(|e| format!("QQ Music JSON serialize error: {e}"))?;
+    let sign = crate::platforms::tx::zzc_sign(&body_str);
+    let url = format!("https://u.y.qq.com/cgi-bin/musics.fcg?sign={sign}");
     let mut req = client
-        .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+        .post(&url)
         .timeout(Duration::from_secs(10))
-        .header("User-Agent", DESKTOP_UA)
+        .header("User-Agent", user_agent)
         .header("Referer", "https://y.qq.com/")
-        .json(&body);
+        .header("Content-Type", "application/json")
+        .body(body_str);
     if let Some(c) = creds_opt {
         req = req.header("Cookie", &c.raw_cookie);
     }
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("QQ Music musicu failed: {e}"))?;
+        .map_err(|e| format!("QQ Music musicu failed: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        return Err(format!("QQ Music musicu HTTP {}", resp.status().as_u16()));
+    }
     resp.json::<Value>()
         .await
-        .map_err(|e| format!("QQ Music musicu JSON error: {e}"))
+        .map_err(|e| format!("QQ Music musicu JSON error: {}", e.without_url()))
 }
 
-pub async fn fetch_user_playlists(
+async fn musicu_post(
     client: &Client,
-    creds: &QqCredentials,
-) -> Result<Vec<CollectionSummary>, String> {
-    let gtk = hash33(&creds.music_key, 5381);
-    let body = json!({
-        "comm": {
-            "ct": 24,
-            "cv": 0,
-            "g_tk": gtk,
-            "uin": creds.uin,
-            "format": "json",
-            "platform": "yqq.json",
-        },
-        "req_0": {
-            "module": "music.musicasset.PlaylistBaseRead",
-            "method": "GetPlaylistByUin",
-            "param": { "uin": creds.uin }
-        }
+    creds_opt: Option<&QqCredentials>,
+    body: Value,
+) -> Result<Value, String> {
+    signed_musicu_post(client, creds_opt, DESKTOP_UA, &body).await
+}
+
+fn build_auth_comm(creds: &QqCredentials) -> Value {
+    let tme_login_type = if creds.is_wechat { 1 } else { 2 };
+    let mut comm = json!({
+        "ct": 24,
+        "cv": 0,
+        "g_tk": hash33(&creds.music_key, 5381),
+        "uin": creds.uin,
+        "authst": creds.music_key,
+        "tmeAppID": "qqmusic",
+        "tmeLoginType": tme_login_type,
+        "format": "json",
+        "platform": "yqq.json",
     });
-    let val = musicu_post(client, Some(creds), body).await?;
-    let list = val
+    if !creds.openid.is_empty() {
+        comm["openid"] = json!(creds.openid);
+    }
+    comm
+}
+
+fn is_qq_auth_expired_code(code: i64) -> bool {
+    matches!(code, 1000 | 2000 | 100001 | -1000)
+}
+
+fn parse_user_playlists_from_responses(
+    musicu_val: &Value,
+    homepage_val: Option<&Value>,
+    fav_val: Option<&Value>,
+) -> Result<Vec<CollectionSummary>, String> {
+    let top_code = musicu_val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+    let req_code = musicu_val
+        .pointer("/req_0/code")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if is_qq_auth_expired_code(top_code) || is_qq_auth_expired_code(req_code) {
+        return Err("QQ 音乐登录态已失效，请重新登录 / QQ Music session expired".into());
+    }
+
+    let mut out: Vec<CollectionSummary> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let created_list = musicu_val
         .pointer("/req_0/data/v_playlist")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
 
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
-        let id = item
+    for item in created_list {
+        let dir_id = item
+            .get("dirId")
+            .or_else(|| item.get("dirid"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let is_liked = dir_id == 201;
+        let raw_tid = item
             .get("tid")
             .or_else(|| item.get("diss_id"))
             .and_then(|v| {
@@ -748,44 +954,314 @@ pub async fn fetch_user_playlists(
                     .or_else(|| v.as_str().map(str::to_string))
             })
             .unwrap_or_default();
-        if id.is_empty() || id == "0" {
+        let id = if !raw_tid.is_empty() && raw_tid != "0" {
+            raw_tid
+        } else if is_liked {
+            "dir:201".to_string()
+        } else {
             continue;
-        }
-        let title = item
+        };
+        let mut title = item
             .get("dirName")
             .or_else(|| item.get("diss_name"))
+            .or_else(|| item.get("title"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()
             .to_string();
         if title.is_empty() {
-            continue;
+            if is_liked {
+                title = "我喜欢".to_string();
+            } else {
+                continue;
+            }
         }
         let cover_url = item
             .get("picUrl")
             .or_else(|| item.get("diss_cover"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(|s| s.replace("http://", "https://"));
+            .map(upgrade_https);
         let track_count = item
             .get("songNum")
             .or_else(|| item.get("song_cnt"))
             .and_then(|v| v.as_u64())
             .map(|n| n as u32);
         let play_count = item.get("listenNum").and_then(|v| v.as_u64());
-        out.push(CollectionSummary {
-            id,
-            source: "tx".into(),
-            kind: "playlist".into(),
-            title,
-            subtitle: "QQ 音乐歌单".into(),
-            cover_url,
-            track_count,
-            play_count,
-            plugin_id: None,
-        });
+        if seen.insert(id.clone()) {
+            out.push(CollectionSummary {
+                id,
+                source: "tx".into(),
+                kind: "playlist".into(),
+                title,
+                subtitle: if is_liked {
+                    "我喜欢的音乐 · QQ 音乐".into()
+                } else {
+                    "QQ 音乐歌单".into()
+                },
+                cover_url,
+                track_count,
+                play_count,
+                plugin_id: None,
+            });
+        }
     }
+
+    // Also inspect any subscribed/collected playlists returned inside musicu response
+    for key in ["v_collect", "v_fav", "disslist", "cdlist"] {
+        if let Some(arr) = musicu_val
+            .pointer(&format!("/req_0/data/{key}"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(summary) = parse_subscribed_playlist_item(item) {
+                    if seen.insert(summary.id.clone()) {
+                        out.push(summary);
+                    }
+                }
+            }
+        }
+    }
+
+    // Merge Liked Songs real tid & created playlists from profile homepage if available
+    if let Some(hp) = homepage_val {
+        let hp_code = hp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if is_qq_auth_expired_code(hp_code) && out.is_empty() {
+            return Err("QQ 音乐登录态已失效，请重新登录 / QQ Music session expired".into());
+        }
+        if hp_code == 0 {
+            if let Some(liked) = hp
+                .pointer("/data/mymusic")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+            {
+                let liked_id = liked
+                    .get("id")
+                    .and_then(|v| {
+                        v.as_i64()
+                            .map(|n| n.to_string())
+                            .or_else(|| v.as_str().map(str::to_string))
+                    })
+                    .filter(|s| !s.is_empty() && s != "0");
+                let liked_title = liked
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("我喜欢")
+                    .to_string();
+                let liked_cover = liked
+                    .get("picurl")
+                    .or_else(|| liked.get("laypic"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(upgrade_https);
+                let liked_count = liked.get("num0").and_then(|v| v.as_u64()).map(|n| n as u32);
+                if let Some(real_id) = liked_id {
+                    if let Some(existing) = out.iter_mut().find(|p| p.id == "dir:201") {
+                        existing.id = real_id.clone();
+                        if existing.cover_url.is_none() {
+                            existing.cover_url = liked_cover;
+                        }
+                        if existing.track_count.is_none() {
+                            existing.track_count = liked_count;
+                        }
+                        seen.insert(real_id);
+                    } else if seen.insert(real_id.clone()) {
+                        out.insert(
+                            0,
+                            CollectionSummary {
+                                id: real_id,
+                                source: "tx".into(),
+                                kind: "playlist".into(),
+                                title: liked_title,
+                                subtitle: "我喜欢的音乐 · QQ 音乐".into(),
+                                cover_url: liked_cover,
+                                track_count: liked_count,
+                                play_count: None,
+                                plugin_id: None,
+                            },
+                        );
+                    }
+                }
+            }
+
+            if let Some(mydiss) = hp.pointer("/data/mydiss/list").and_then(|v| v.as_array()) {
+                for item in mydiss {
+                    let id = item
+                        .get("dissid")
+                        .and_then(|v| {
+                            v.as_i64()
+                                .map(|n| n.to_string())
+                                .or_else(|| v.as_str().map(str::to_string))
+                        })
+                        .unwrap_or_default();
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if id.is_empty() || id == "0" || title.is_empty() || !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    let cover_url = item
+                        .get("picurl")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(upgrade_https);
+                    out.push(CollectionSummary {
+                        id,
+                        source: "tx".into(),
+                        kind: "playlist".into(),
+                        title,
+                        subtitle: "QQ 音乐歌单".into(),
+                        cover_url,
+                        track_count: None,
+                        play_count: None,
+                        plugin_id: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Merge subscribed/collected playlists from fcg_get_profile_order_asset.fcg
+    if let Some(fav) = fav_val {
+        if fav.get("code").and_then(|v| v.as_i64()) == Some(0) {
+            if let Some(cdlist) = fav.pointer("/data/cdlist").and_then(|v| v.as_array()) {
+                for item in cdlist {
+                    if let Some(summary) = parse_subscribed_playlist_item(item) {
+                        if seen.insert(summary.id.clone()) {
+                            out.push(summary);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(out)
+}
+
+fn parse_subscribed_playlist_item(item: &Value) -> Option<CollectionSummary> {
+    let id = item
+        .get("dissid")
+        .or_else(|| item.get("tid"))
+        .or_else(|| item.get("diss_id"))
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_string))
+        })
+        .unwrap_or_default();
+    if id.is_empty() || id == "0" {
+        return None;
+    }
+    let title = item
+        .get("dissname")
+        .or_else(|| item.get("dirName"))
+        .or_else(|| item.get("diss_name"))
+        .or_else(|| item.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let cover_url = item
+        .get("logo")
+        .or_else(|| item.get("picUrl"))
+        .or_else(|| item.get("diss_cover"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(upgrade_https);
+    let track_count = item
+        .get("songnum")
+        .or_else(|| item.get("songNum"))
+        .or_else(|| item.get("song_cnt"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    let play_count = item
+        .get("listennum")
+        .or_else(|| item.get("listenNum"))
+        .and_then(|v| v.as_u64());
+    let creator = item
+        .get("nickname")
+        .or_else(|| item.pointer("/creator/nick"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let subtitle = match creator {
+        Some(c) => format!("收藏歌单 · {c}"),
+        None => "收藏的 QQ 音乐歌单".to_string(),
+    };
+    Some(CollectionSummary {
+        id,
+        source: "tx".into(),
+        kind: "playlist".into(),
+        title,
+        subtitle,
+        cover_url,
+        track_count,
+        play_count,
+        plugin_id: None,
+    })
+}
+
+pub async fn fetch_user_playlists(
+    client: &Client,
+    creds: &QqCredentials,
+) -> Result<Vec<CollectionSummary>, String> {
+    let gtk = hash33(&creds.music_key, 5381);
+    let body = json!({
+        "comm": build_auth_comm(creds),
+        "req_0": {
+            "module": "music.musicasset.PlaylistBaseRead",
+            "method": "GetPlaylistByUin",
+            "param": { "uin": creds.uin }
+        }
+    });
+    let homepage_url = format!(
+        "https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?g_tk={gtk}&format=json&inCharset=utf-8&outCharset=utf-8&notice=0&cid=205360838&needNewCode=0&loginUin={}&hostUin=0&userid={}&reqfrom=1",
+        creds.uin, creds.uin
+    );
+    let fav_url = format!(
+        "https://c6.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?g_tk={gtk}&format=json&inCharset=utf-8&outCharset=utf-8&notice=0&ct=20&cid=205360956&userid={}&reqtype=3&sin=0&ein=100",
+        creds.uin
+    );
+
+    let (musicu_res, homepage_val, fav_val) = tokio::join!(
+        musicu_post(client, Some(creds), body),
+        async {
+            let resp = client
+                .get(&homepage_url)
+                .timeout(Duration::from_secs(5))
+                .header("User-Agent", DESKTOP_UA)
+                .header("Referer", "https://y.qq.com/")
+                .header("Cookie", &creds.raw_cookie)
+                .send()
+                .await
+                .ok()?;
+            resp.json::<Value>().await.ok()
+        },
+        async {
+            let resp = client
+                .get(&fav_url)
+                .timeout(Duration::from_secs(5))
+                .header("User-Agent", DESKTOP_UA)
+                .header("Referer", "https://y.qq.com/")
+                .header("Cookie", &creds.raw_cookie)
+                .send()
+                .await
+                .ok()?;
+            resp.json::<Value>().await.ok()
+        },
+    );
+
+    let musicu_val = musicu_res?;
+    parse_user_playlists_from_responses(&musicu_val, homepage_val.as_ref(), fav_val.as_ref())
 }
 
 pub async fn fetch_recommend_playlists(
@@ -938,14 +1414,17 @@ pub async fn fetch_collection_detail(
     kind: &str,
     id: &str,
 ) -> Result<CollectionDetail, String> {
-    let num_id: i64 = id
-        .trim()
-        .parse()
-        .map_err(|_| "invalid QQ Music collection id".to_string())?;
+    let trimmed_id = id.trim();
 
     if kind == "ranking" {
+        let num_id: i64 = trimmed_id
+            .parse()
+            .map_err(|_| "invalid QQ Music collection id".to_string())?;
+        let comm = creds_opt.map(build_auth_comm).unwrap_or_else(
+            || json!({ "ct": 24, "cv": 0, "format": "json", "platform": "yqq.json" }),
+        );
         let body = json!({
-            "comm": { "ct": 24, "cv": 0, "format": "json", "platform": "yqq.json" },
+            "comm": comm,
             "req_0": {
                 "module": "music.musicToplist.Toplist",
                 "method": "GetDetail",
@@ -1002,15 +1481,41 @@ pub async fn fetch_collection_detail(
         });
     }
 
-    let mut comm = json!({
-        "ct": 24,
-        "cv": 0,
-        "format": "json",
-        "platform": "yqq.json",
+    let (disstid, dirid) = if let Some(dir_str) = trimmed_id.strip_prefix("dir:") {
+        let dir_num: i64 = dir_str
+            .parse()
+            .map_err(|_| "invalid QQ Music directory id".to_string())?;
+        (0i64, dir_num)
+    } else {
+        let num_id: i64 = trimmed_id
+            .parse()
+            .map_err(|_| "invalid QQ Music collection id".to_string())?;
+        (num_id, 0i64)
+    };
+
+    let comm = creds_opt.map(build_auth_comm).unwrap_or_else(|| {
+        json!({
+            "ct": 24,
+            "cv": 0,
+            "format": "json",
+            "platform": "yqq.json",
+        })
     });
-    if let Some(c) = creds_opt {
-        comm["g_tk"] = json!(hash33(&c.music_key, 5381));
-        comm["uin"] = json!(c.uin);
+
+    let mut param = json!({
+        "disstid": disstid,
+        "dirid": dirid,
+        "tag": true,
+        "song_begin": 0,
+        "song_num": 100,
+        "userinfo": true,
+        "orderlist": true,
+        "onlysonglist": false,
+    });
+    if dirid > 0 {
+        if let Some(c) = creds_opt {
+            param["uin"] = json!(c.uin);
+        }
     }
 
     let body = json!({
@@ -1018,16 +1523,7 @@ pub async fn fetch_collection_detail(
         "req_0": {
             "module": "music.srfDissInfo.DissInfo",
             "method": "CgiGetDiss",
-            "param": {
-                "disstid": num_id,
-                "dirid": 0,
-                "tag": true,
-                "song_begin": 0,
-                "song_num": 100,
-                "userinfo": true,
-                "orderlist": true,
-                "onlysonglist": false,
-            }
+            "param": param
         }
     });
     let val = musicu_post(client, creds_opt, body).await?;
@@ -1081,6 +1577,69 @@ pub async fn fetch_collection_detail(
     })
 }
 
+pub fn is_qq_trial_vkey_entry(entry: &Value, purl: &str, expected_duration_secs: f64) -> bool {
+    for flag in ["ifpreview", "is_preview", "isPreview", "preview", "isTry"] {
+        if let Some(v) = entry.get(flag) {
+            if v.as_bool() == Some(true) || v.as_i64().unwrap_or(0) > 0 {
+                return true;
+            }
+        }
+    }
+    let filename = entry.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+    let path_part = purl.split('?').next().unwrap_or(purl);
+    let basename = path_part.rsplit('/').next().unwrap_or(path_part);
+    let lower_name = basename.to_ascii_lowercase();
+    let lower_fn = filename.to_ascii_lowercase();
+    if lower_name.starts_with("rs02")
+        || lower_fn.starts_with("rs02")
+        || lower_name.contains("preview")
+        || lower_name.contains("audition")
+        || lower_name.contains("try_")
+    {
+        return true;
+    }
+    if expected_duration_secs > 90.0 {
+        if let Some(raw_dur) = entry
+            .get("duration")
+            .or_else(|| entry.get("playtime"))
+            .or_else(|| entry.get("interval"))
+            .and_then(|v| v.as_u64())
+        {
+            if raw_dur > 0 {
+                let dur_secs = if raw_dur > 1000 {
+                    raw_dur / 1000
+                } else {
+                    raw_dur
+                };
+                if dur_secs > 0 && dur_secs <= 62 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn pick_best_sip(data: &Value) -> &str {
+    let candidates: Vec<&str> = data
+        .get("sip")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("http://ws"))
+                .collect()
+        })
+        .unwrap_or_default();
+    candidates
+        .iter()
+        .copied()
+        .find(|s| !is_ip_host_url(s))
+        .or_else(|| candidates.first().copied())
+        .unwrap_or("https://isure.stream.qqmusic.qq.com/")
+}
+
 pub async fn resolve_official_playback(
     client: &Client,
     creds: &QqCredentials,
@@ -1102,12 +1661,17 @@ pub async fn resolve_official_playback(
             ("F000", ".flac", Quality::Flac, "audio/flac"),
             ("M800", ".mp3", Quality::Mp3320k, "audio/mpeg"),
             ("M500", ".mp3", Quality::Mp3128k, "audio/mpeg"),
+            ("C400", ".m4a", Quality::Mp3128k, "audio/mp4"),
         ],
         Quality::Mp3320k => &[
             ("M800", ".mp3", Quality::Mp3320k, "audio/mpeg"),
             ("M500", ".mp3", Quality::Mp3128k, "audio/mpeg"),
+            ("C400", ".m4a", Quality::Mp3128k, "audio/mp4"),
         ],
-        Quality::Mp3128k => &[("M500", ".mp3", Quality::Mp3128k, "audio/mpeg")],
+        Quality::Mp3128k => &[
+            ("M500", ".mp3", Quality::Mp3128k, "audio/mpeg"),
+            ("C400", ".m4a", Quality::Mp3128k, "audio/mp4"),
+        ],
     };
 
     let guid = format!("{:010}", rand::random::<u32>() % 1_000_000_000);
@@ -1120,17 +1684,22 @@ pub async fn resolve_official_playback(
             Some(mm) => format!("{prefix}{mm}{ext}"),
             None => format!("{prefix}{songmid}{ext}"),
         };
+        let mut comm = json!({
+            "ct": 11,
+            "cv": 14090008,
+            "v": 14090008,
+            "qq": creds.uin,
+            "uin": creds.uin,
+            "authst": creds.music_key,
+            "tmeAppID": "qqmusic",
+            "tmeLoginType": tme_login_type,
+            "format": "json",
+        });
+        if !creds.openid.is_empty() {
+            comm["openid"] = json!(creds.openid);
+        }
         let body = json!({
-            "comm": {
-                "ct": 11,
-                "cv": 14090008,
-                "v": 14090008,
-                "qq": creds.uin,
-                "authst": creds.music_key,
-                "tmeAppID": "qqmusic",
-                "tmeLoginType": tme_login_type,
-                "format": "json",
-            },
+            "comm": comm,
             "req_0": {
                 "module": "music.vkey.GetVkey",
                 "method": "UrlGetVkey",
@@ -1140,34 +1709,19 @@ pub async fn resolve_official_playback(
                     "guid": guid,
                     "songmid": [songmid],
                     "songtype": [0],
-                    "ctx": 0,
+                    "ctx": 1,
                 }
             }
         });
 
-        let resp = client
-            .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
-            .timeout(Duration::from_secs(10))
-            .header("User-Agent", ANDROID_QQMUSIC_UA)
-            .header("Referer", "https://y.qq.com/")
-            .header("Cookie", &creds.raw_cookie)
-            .json(&body)
-            .send()
-            .await;
-
-        let val: Value = match resp {
-            Ok(r) => match r.json().await {
+        let val: Value =
+            match signed_musicu_post(client, Some(creds), ANDROID_QQMUSIC_UA, &body).await {
                 Ok(v) => v,
                 Err(e) => {
-                    last_err = format!("QQ Music vkey JSON error: {}", e.without_url());
+                    last_err = format!("QQ Music vkey request failed: {e}");
                     continue;
                 }
-            },
-            Err(e) => {
-                last_err = format!("QQ Music vkey request failed: {}", e.without_url());
-                continue;
-            }
-        };
+            };
 
         let Some(data) = val.pointer("/req_0/data") else {
             last_err = "QQ Music vkey missing data".into();
@@ -1191,23 +1745,19 @@ pub async fn resolve_official_playback(
             saw_vip_restricted = true;
             continue;
         }
+        if is_qq_trial_vkey_entry(entry, purl, track.duration_secs) {
+            saw_vip_restricted = true;
+            last_err = "QQ Music returned trial/preview clip".into();
+            continue;
+        }
 
-        let sip = data
-            .get("sip")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .find(|s| !s.is_empty() && !s.starts_with("http://ws"))
-            })
-            .unwrap_or("https://isure.stream.qqmusic.qq.com/");
-
+        let sip = pick_best_sip(data);
         let full_url = if purl.starts_with("http://") || purl.starts_with("https://") {
-            upgrade_https(purl)
+            upgrade_https_unless_ip(purl)
         } else {
             format!(
                 "{}{}",
-                upgrade_https(sip).trim_end_matches('/'),
+                upgrade_https_unless_ip(sip).trim_end_matches('/'),
                 if purl.starts_with('/') {
                     purl.to_string()
                 } else {
@@ -1372,6 +1922,114 @@ mod tests {
         let creds = parse_qq_cookie("uin=o123456789; qm_keyst=Q_H_L_5abc123").unwrap();
         assert_eq!(creds.uin, "123456789");
         assert_eq!(creds.music_key, "Q_H_L_5abc123");
+        assert!(!creds.is_wechat);
         assert!(parse_qq_cookie("foo=bar").is_err());
+
+        // Leading 'o' and leading zeros stripped, preserving "0" only when all zeros
+        assert_eq!(normalize_uin("o000123456"), "123456");
+        assert_eq!(normalize_uin("0000"), "0");
+        assert_eq!(normalize_uin("o000"), "0");
+        let zero_padded = parse_qq_cookie("uin=o000987654; qm_keyst=Q_H_L_5abc").unwrap();
+        assert_eq!(zero_padded.uin, "987654");
+
+        // Reads openid & encryptUin from extra_json and marks WeChat login
+        let extra = r#"{"channel":"wx_qr","openid":"wx_open_1","encryptUin":"enc_u_9"}"#;
+        let wx =
+            parse_qq_cookie_with_extra("uin=o00112233; qm_keyst=W_X_token", Some(extra)).unwrap();
+        assert!(wx.is_wechat);
+        assert_eq!(wx.uin, "112233");
+        assert_eq!(wx.openid, "wx_open_1");
+        assert_eq!(wx.encrypt_uin, "enc_u_9");
+        assert!(wx.raw_cookie.contains("openid=wx_open_1"));
+        assert!(wx.raw_cookie.contains("wxopenid=wx_open_1"));
+        assert!(wx.raw_cookie.contains("wxuin=112233"));
+        assert!(wx.raw_cookie.contains("encryptUin=enc_u_9"));
+    }
+
+    #[test]
+    fn builds_wechat_authorized_cookie_with_extra_fields() {
+        let data = json!({
+            "str_musicid": "o0001152921504",
+            "musickey": "W_X_secret_key",
+            "openid": "oOpen123",
+            "unionid": "uUnion456",
+            "encryptUin": "oK-z7e-k",
+            "expired_at": 1_800_000_000
+        });
+        let QqQrPoll::Authorized {
+            cookie,
+            extra_json,
+            uin,
+        } = build_authorized_from_login_data(&data, "wx_qr").unwrap()
+        else {
+            panic!("expected authorized");
+        };
+        assert_eq!(uin, "1152921504");
+        assert!(cookie.contains("login_type=2"));
+        assert!(cookie.contains("openid=oOpen123"));
+        assert!(cookie.contains("wxopenid=oOpen123"));
+        assert!(cookie.contains("unionid=uUnion456"));
+        assert!(cookie.contains("encryptUin=oK-z7e-k"));
+        assert!(cookie.contains("wxuin=1152921504"));
+        assert!(extra_json.contains("oOpen123"));
+    }
+
+    #[test]
+    fn keeps_liked_songs_and_subscribed_playlists() {
+        let musicu_val = json!({
+            "code": 0,
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "v_playlist": [
+                        { "dirId": 201, "tid": 0, "dirName": "我喜欢", "songNum": 42 },
+                        { "dirId": 1, "tid": 998877, "dirName": "自建歌单", "songNum": 12 }
+                    ]
+                }
+            }
+        });
+        let fav_val = json!({
+            "code": 0,
+            "data": {
+                "cdlist": [
+                    { "dissid": 556677, "dissname": "收藏歌单A", "songnum": 30, "nickname": "DJ" }
+                ]
+            }
+        });
+        let playlists =
+            parse_user_playlists_from_responses(&musicu_val, None, Some(&fav_val)).unwrap();
+        assert_eq!(playlists.len(), 3);
+        assert_eq!(playlists[0].id, "dir:201");
+        assert_eq!(playlists[0].title, "我喜欢");
+        assert_eq!(playlists[1].id, "998877");
+        assert_eq!(playlists[2].id, "556677");
+        assert!(playlists[2].subtitle.contains("DJ"));
+    }
+
+    #[test]
+    fn preserves_http_for_raw_ip_sip_and_detects_trial_urls() {
+        assert_eq!(
+            upgrade_https_unless_ip("http://183.60.15.10/amobile.music.tc.qq.com/"),
+            "http://183.60.15.10/amobile.music.tc.qq.com/"
+        );
+        assert_eq!(
+            upgrade_https_unless_ip("http://isure.stream.qqmusic.qq.com/"),
+            "https://isure.stream.qqmusic.qq.com/"
+        );
+        assert!(is_qq_trial_vkey_entry(
+            &json!({ "filename": "RS02001abc.mp3", "result": 0 }),
+            "RS02001abc.mp3?vkey=1",
+            240.0
+        ));
+        assert!(is_qq_trial_vkey_entry(
+            &json!({ "ifpreview": 1, "result": 0 }),
+            "C400001abc.m4a?vkey=1",
+            240.0
+        ));
+        assert!(!is_qq_trial_vkey_entry(
+            &json!({ "filename": "C400001abc.m4a", "result": 0 }),
+            "C400001abc.m4a?vkey=1",
+            240.0
+        ));
     }
 }
